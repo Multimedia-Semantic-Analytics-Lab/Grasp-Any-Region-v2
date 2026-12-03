@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grasp Any Region Demo</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+  <script src="/static/masks.js" defer></script>
+  <script src="/static/layout.js" defer></script>
+</head>
+<body>
+  <header><h1>GRASP ANY REGION DEMO</h1></header>
+  <main>
+    <div id="preview-banner" class="banner" hidden>Preview mode · Inference is disabled</div>
+    <div class="workspace">
+      <div class="left-column">
+      <section class="image-panel panel">
+        <input id="upload" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        <div class="toolbar" aria-label="Selection tools">
+          <button id="upload-button" class="button secondary" type="button">Upload Image</button>
+          <button id="box-tool" class="tool active" type="button">▣ Box</button>
+          <button id="point-tool" class="tool" type="button">✦ Point Mask</button>
+          <span class="toolbar-spacer"></span><button id="undo" class="text-button" disabled>Undo</button><button id="clear" class="text-button" disabled>Clear</button>
+        </div>
+        <div id="drop-zone" class="drop-zone">
+          <button id="empty-state" type="button" aria-label="Upload an image"><span class="upload-symbol" aria-hidden="true">↥</span><span>Drop an image here or click to upload</span></button>
+          <canvas id="image-canvas" hidden aria-label="Image region canvas: drag to draw a box"></canvas>
+          <div id="busy-overlay" hidden><span class="spinner"></span><strong id="busy-label">Processing…</strong></div>
+        </div>
+      </section>
+      </div>
+      <div class="right-column">
+      <aside class="panel regions-panel">
+        <div class="panel-heading"><h2>Selected Regions</h2><span id="region-count">0 / 1</span></div>
+        <div id="region-list"></div>
+      </aside>
+      <div class="resize-handle row-handle" id="resize-regions" role="separator" tabindex="0" aria-label="Resize regions and input" aria-orientation="horizontal"></div>
+      <section class="panel controls-panel">
+        <div class="panel-heading"><h2>Input</h2></div>
+        <p id="selection-note" class="selection-note" role="alert" hidden></p>
+        <label class="field-label" for="question">Question</label>
+        <div class="question-editor">
+          <div id="question-highlight" aria-hidden="true"></div>
+          <textarea id="question" rows="3" maxlength="3000" spellcheck="false"></textarea>
+        </div>
+        <button id="generate" class="button primary" disabled><span id="generate-label">Generate</span><span>↗</span></button>
+      </section>
+      </div>
+      <div class="resize-handle column-handle" id="resize-columns" role="separator" tabindex="0" aria-label="Resize sidebar" aria-orientation="vertical"></div>
+      <div class="resize-handle row-handle" id="resize-upper" role="separator" tabindex="0" aria-label="Resize upper panels" aria-orientation="horizontal"></div>
+      <section class="panel answer-panel" aria-live="polite">
+        <div class="panel-heading"><h2>Output</h2><button id="copy" class="text-button" disabled>Copy</button></div>
+        <div class="answer-content" tabindex="0" role="region" aria-label="Answer text">
+          <div id="error" role="alert" hidden></div>
+          <div id="answer"></div>
+        </div>
+      </section>
+      <div class="resize-handle row-handle" id="resize-output" role="separator" tabindex="0" aria-label="Resize output" aria-orientation="horizontal"></div>
+    </div>
+    <section id="examples-section" class="panel" aria-label="Example images" hidden><div id="examples"></div></section>
+  </main>
+</body>
+</html>

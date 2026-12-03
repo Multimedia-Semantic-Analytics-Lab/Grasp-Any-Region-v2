@@ -1,0 +1,28 @@
+{
+  "upstream": "https://github.com/verl-project/verl",
+  "base_commit": "c791da0bfcd7d7b560b1e461d2c188145b39c353",
+  "patch_sha256": "3c30567f4f74b8ac47c0a45f2db2d62bba092710f72d45680fcb27813ee3b2f5",
+  "files": {
+    "tests/workers/test_distillation_topk_symmetry_on_cpu.py": "347dc4ce9f15f7a966714d209ca415b1123a24ab8d08b70b530003f7e2029567",
+    "verl/checkpoint_engine/base.py": "e65c54c8e7e828149b1c22b6138dca7b3d631d23098dabf285ef2cbe251e9d94",
+    "verl/experimental/agent_loop/agent_loop.py": "1f99c36f23ad13830fddfba30359dde08d2a8bc277ff50d4b259fb700999dbc9",
+    "verl/experimental/agent_loop/single_turn_agent_loop.py": "3e414ce43efee5608082b032dba86a2452188343084d748bcbf6a8b2cc883022",
+    "verl/experimental/teacher_loop/teacher_manager.py": "0ce6363f29f3688768242a79155446d56b5c15f569d02a19226f4c0ac80cae69",
+    "verl/experimental/teacher_loop/teacher_model.py": "31bf9ecd12ae7ca89780fd3dbad6ac32b79fc998f077220a24ae145b73bb1a7e",
+    "verl/single_controller/base/worker.py": "b7ca5c939607ae2881d5f62f89f6b3bde62400e1c4ed5afb31aafc25b3c78d30",
+    "verl/single_controller/ray/base.py": "8657dc774c41b10160070b62f0f7b40a13111e4d8133fc7b5830ab99bb5a6e82",
+    "verl/trainer/distillation/fsdp/losses.py": "2260bac0e75abcf716f12efec9de0b878ec0b65dab96df4867d6e035b3521b46",
+    "verl/trainer/distillation/losses.py": "c9b5e1a546c3f1a7b99748464f237f414a3012369ecd6eaad1a039134bd6c0df",
+    "verl/trainer/ppo/v1/trainer_base.py": "4757700e4fa83ef45f3ed3c15f9ac1079e13a38dc12bbc04aa7bce903f4dc46b",
+    "verl/workers/config/distillation.py": "702f5d96bc37ce078f229142b8b9d0f0d5f669d69e8831b8c6e2838edac49a8a",
+    "verl/workers/engine_workers.py": "566a7d3db3ce6501ecb4f487e3af3ef224bfdcbaac4ebb10eda242c33021fe0d",
+    "verl/workers/rollout/base.py": "19e895c50c8f813e3c6dbb8e5298e2c6819293f9f0254b55dd8c7c7e48d8a8e2",
+    "verl/workers/rollout/replica.py": "3279c53178359f7dffe1a81a7197fe4140468e04635fa1ae91f0d8afa93539f0",
+    "verl/workers/rollout/utils.py": "4cef81a374152e235d61aaeec37079d189308a8b389ac998c496091f5bad9750",
+    "verl/workers/rollout/vllm_rollout/vllm_async_server.py": "05e0d895fee0c5ae1201a5b6a2721e3982a7cdfefcec1184e5eacb4f1fd42eea",
+    "verl/workers/rollout/vllm_rollout/vllm_pd_replica.py": "938801a940c4e33f9379013a350401b58f3f738277a703fb5a63705e6dd1e385",
+    "tests/workers/test_engine_workers_sync_memory_on_cpu.py": "0192b4b494d2ef97626bb713dcffee4d7bd819aa9b6ff19490b88f04abe67091",
+    "verl/workers/rollout/hf_async_rollout/__init__.py": "5186f66dc0ac077f5f1586ee1ea9a270b1ff9c340a5ee7468a7c23b16a8e3db5",
+    "verl/workers/rollout/hf_async_rollout/hf_async_server.py": "73bc9ab796ed8bfe2dd0b05a0d56760fa90c72e551ea7653399c48defeabc4ff"
+  }
+}

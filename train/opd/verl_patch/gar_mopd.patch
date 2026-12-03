@@ -1,0 +1,2700 @@
+diff --git a/tests/workers/test_distillation_topk_symmetry_on_cpu.py b/tests/workers/test_distillation_topk_symmetry_on_cpu.py
+index 8de34b5f..50f6f9f0 100644
+--- a/tests/workers/test_distillation_topk_symmetry_on_cpu.py
++++ b/tests/workers/test_distillation_topk_symmetry_on_cpu.py
+@@ -39,18 +39,131 @@ from unittest.mock import patch
+ 
+ import pytest
+ import torch
+-from tensordict import TensorDict
++from tensordict import NonTensorStack, TensorDict
+ 
+ from verl.trainer.distillation.fsdp.losses import compute_forward_kl_topk as compute_fsdp_forward_kl_topk
+ from verl.trainer.distillation.losses import compute_forward_kl_topk as collect_forward_kl_topk_metrics
+ from verl.utils import tensordict_utils as tu
+ from verl.utils.dataset.dataset_utils import DatasetPadMode
+ from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
++from verl.workers.config import DistillationLossConfig
+ 
+ _VOCAB_SIZE = 8
+ _DISTILLATION_KEYS = ("distillation_losses", "student_mass", "overlap_count", "overlap_token_advantage")
+ 
+ 
++def test_supervised_fkl_update_independent_of_old_logprobs_and_entropy():
++    """Bypassing the diagnostic forward must preserve the actual optimizer update."""
++    from verl.trainer.distillation.losses import distillation_ppo_loss
++
++    torch.manual_seed(19)
++    initial = torch.randn(8, 4)
++    inputs = torch.randn(3, 4)
++    results = []
++    for auxiliary in ("recomputed", "rollout", "absent"):
++        weight = torch.nn.Parameter(initial.clone())
++        optimizer = torch.optim.AdamW([weight], lr=3e-7)
++        config = SimpleNamespace(
++            teacher_models={"default": None},
++            distillation_loss=DistillationLossConfig(
++                loss_mode="forward_kl_topk", use_policy_gradient=False,
++                use_task_rewards=False, loss_max_clamp=None, log_prob_min_clamp=None,
++                use_chunked_topk=True, chunked_topk_chunk_size=2, topk=2,
++            ),
++        )
++        data = TensorDict({
++            "prompts": torch.tensor([[1]]), "responses": torch.tensor([[2, 3]]),
++            "attention_mask": torch.ones(1, 3, dtype=torch.long),
++            "response_mask": torch.ones(1, 2, dtype=torch.bool),
++        }, batch_size=[1])
++        tu.assign_non_tensor(data, dp_size=1, global_batch_size=1, batch_num_tokens=2)
++        if auxiliary != "absent":
++            # Deliberately incompatible values: these must have no effect on pure FKL.
++            value = -0.1 if auxiliary == "recomputed" else -15.0
++            data["old_log_probs"] = torch.full((1, 2), value)
++        outputs = compute_fsdp_forward_kl_topk(
++            student_logits=(inputs @ weight.T).unsqueeze(0),
++            teacher_topk_log_probs=_nested_from_rows([[0.7, 0.2]] * 3).log(),
++            teacher_topk_ids=_nested_from_rows([[1, 2]] * 3).long(),
++            config=config, data_format="thd",
++        )
++        outputs = {key: value.squeeze(0) for key, value in outputs.items()}
++        if auxiliary == "recomputed":
++            outputs["entropy"] = torch.full((3,), float("nan"))
++        actor = SimpleNamespace(loss_agg_mode="seq-mean-token-mean", global_batch_info={})
++        loss, _ = distillation_ppo_loss(actor, config, model_output=outputs, data=data)
++        loss.backward()
++        gradient = weight.grad.clone()
++        optimizer.step()
++        results.append((loss.detach(), gradient, weight.detach().clone()))
++    for result in results[1:]:
++        for actual, expected in zip(result, results[0], strict=True):
++            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++
++
++def test_rollout_bypass_does_not_call_student_forward():
++    from unittest.mock import Mock
++
++    from omegaconf import OmegaConf
++    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
++
++    logprobs = torch.tensor([[-0.5, -1.25]])
++    data = TensorDict({"rollout_log_probs": logprobs}, batch_size=[1])
++    trainer = SimpleNamespace(
++        config=OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": True}}}),
++        actor_rollout_wg=Mock(),
++    )
++    batch = SimpleNamespace(keys=["sample"], partition_id="train")
++    module = "verl.trainer.ppo.v1.trainer_base"
++    with patch(f"{module}.tq.kv_batch_get", return_value=data), patch(f"{module}.tq.kv_batch_put") as put:
++        returned = PPOTrainer._compute_old_log_prob(trainer, batch, metrics={})
++    assert returned is batch
++    trainer.actor_rollout_wg.compute_log_prob.assert_not_called()
++    torch.testing.assert_close(put.call_args.kwargs["fields"]["old_log_probs"], logprobs)
++
++
++def test_mopd_equal_sequence_weight_and_source_contributions():
++    from verl.trainer.distillation.losses import distillation_loss
++
++    actor = SimpleNamespace(loss_agg_mode="seq-mean-token-mean", global_batch_info={})
++    config = SimpleNamespace(
++        teacher_models={"region": None, "wholeimage": None},
++        distillation_loss=DistillationLossConfig(loss_mode="forward_kl_topk", use_policy_gradient=False, loss_max_clamp=None),
++    )
++    data = TensorDict({
++        "prompts": torch.ones(2, 1, dtype=torch.long),
++        "responses": torch.ones(2, 3, dtype=torch.long),
++        "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]]),
++        "response_mask": torch.tensor([[1, 1, 1], [1, 1, 0]]),
++        "data_source": NonTensorStack("region", "wholeimage"),
++    }, batch_size=[2])
++    tu.assign_non_tensor(data, dp_size=1, global_batch_size=2, batch_num_tokens=5)
++    values = torch.tensor([2., 2., 2., 0., 4., 4., 0.], requires_grad=True)
++    loss, metrics = distillation_loss(actor, config, {
++        "distillation_losses": values, "student_mass": torch.full((7,), .99),
++        "teacher_mass": torch.full((7,), .98),
++    }, data)
++    torch.testing.assert_close(loss, torch.tensor(3.))
++    assert metrics["distillation/region/loss_contribution"].aggregate() == 1.
++    assert metrics["distillation/wholeimage/loss_contribution"].aggregate() == 2.
++    loss.backward()
++    torch.testing.assert_close(values.grad[:3].sum(), torch.tensor(.5))
++    torch.testing.assert_close(values.grad[4:6].sum(), torch.tensor(.5))
++    # Changing dynamic microbatch boundaries must not change loss or gradients.
++    micro_values = values.detach().clone().requires_grad_()
++    micro_total = 0.
++    for row, start, end in ((0, 0, 4), (1, 4, 7)):
++        part, _ = distillation_loss(actor, config, {
++            "distillation_losses": micro_values[start:end],
++            "student_mass": torch.full((end-start,), .99),
++            "teacher_mass": torch.full((end-start,), .98),
++        }, data[row:row+1])
++        micro_total = micro_total + part
++    torch.testing.assert_close(micro_total, loss)
++    micro_total.backward()
++    torch.testing.assert_close(micro_values.grad, values.grad)
++
++
+ def _make_engine_stub():
+     """Bypass FSDPEngineWithLMHead.__init__; set only attributes that
+     prepare_model_outputs touches in this test path (no SP, no fused kernels,
+@@ -195,7 +308,7 @@ def test_forward_kl_topk_emits_overlap_metrics():
+             [torch.log(torch.tensor(0.5)), torch.log(torch.tensor(0.4))],
+         ]
+     ).to(torch.float32)
+-    config = SimpleNamespace(distillation_loss=SimpleNamespace(log_prob_min_clamp=None))
++    config = SimpleNamespace(distillation_loss=DistillationLossConfig(loss_mode="forward_kl_topk", log_prob_min_clamp=None))
+ 
+     output = compute_fsdp_forward_kl_topk(
+         student_logits=logits,
+@@ -218,6 +331,39 @@ def test_forward_kl_topk_emits_overlap_metrics():
+     torch.testing.assert_close(output["overlap_token_advantage"], expected_ota)
+ 
+ 
++@pytest.mark.parametrize("chunked", [False, True])
++def test_disabling_overlap_metrics_preserves_fkl_and_gradient(chunked):
++    torch.manual_seed(7)
++    initial = torch.randn(1, 3, 8)
++    outputs = []
++    gradients = []
++    for enabled in (True, False):
++        logits = initial.clone().requires_grad_()
++        config = SimpleNamespace(distillation_loss=DistillationLossConfig(
++            loss_mode="forward_kl_topk", use_policy_gradient=False,
++            use_task_rewards=False, use_chunked_topk=chunked,
++            compute_overlap_metrics=enabled, chunked_topk_chunk_size=2,
++        ))
++        kwargs = dict(
++            student_logits=logits,
++            teacher_topk_ids=_nested_from_rows([[1, 2], [4, 5], [3, 4]]).long(),
++            teacher_topk_log_probs=_nested_from_rows([[0.7, 0.2]] * 3).log(),
++            config=config, data_format="thd",
++        )
++        if enabled:
++            result = compute_fsdp_forward_kl_topk(**kwargs)
++        else:
++            with patch("torch.topk", side_effect=AssertionError("Diagnostic top-k should be skipped")):
++                result = compute_fsdp_forward_kl_topk(**kwargs)
++            assert set(result) == {"distillation_losses", "student_mass", "teacher_mass"}
++        result["distillation_losses"].sum().backward()
++        outputs.append(result)
++        gradients.append(logits.grad)
++    for key in outputs[1]:
++        torch.testing.assert_close(outputs[0][key], outputs[1][key], rtol=0, atol=0)
++    torch.testing.assert_close(gradients[0], gradients[1], rtol=0, atol=0)
++
++
+ def test_forward_kl_topk_metric_aggregation_for_overlap_outputs():
+     data = TensorDict(
+         {
+diff --git a/verl/checkpoint_engine/base.py b/verl/checkpoint_engine/base.py
+index 3c0d2302..21a2f25a 100644
+--- a/verl/checkpoint_engine/base.py
++++ b/verl/checkpoint_engine/base.py
+@@ -297,7 +297,16 @@ class CheckpointEngineWorker(Worker):
+         *args,
+         **kwargs,
+     ) -> None:
+-        super().__init__()
++        # Forward the base Worker's rank/env kwargs. Under the no-runtime-env
++        # launcher (VERL_DISABLE_RAY_RUNTIME_ENV=1), RayWorkerGroup passes
++        # WORLD_SIZE/RANK/MASTER_ADDR/... via `extra_env_vars` as a constructor
++        # kwarg instead of Ray's runtime_env. A bare super().__init__() would
++        # drop them and Worker.__init__ would KeyError on os.environ["WORLD_SIZE"].
++        worker_init_kwargs = {}
++        for k in ("cuda_visible_devices", "extra_env_vars"):
++            if k in kwargs:
++                worker_init_kwargs[k] = kwargs.pop(k)
++        super().__init__(**worker_init_kwargs)
+         self.rollout_config = rollout_config
+         self.model_config = model_config
+ 
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 1bd98610..23f39283 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
+ """
+ 
+ import asyncio
++import json
+ import logging
+ import os
+ import random
+@@ -78,6 +79,115 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ DEFAULT_ROUTING_CACHE_SIZE = 10000
+ 
+ 
++def _align_independent_teacher_outputs(
++    teacher_ids: torch.Tensor,
++    teacher_logprobs: torch.Tensor,
++    teacher_prompt_length: int,
++    student_prompt_length: int,
++    response_length: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Map teacher rows scored on (teacher_prompt + response) onto (student_prompt + response).
++
++    Row i of a teacher/student tensor predicts token i + 1 of its own sequence, so
++    response token k is predicted by row (prompt_length - 1 + k) on both sides. The
++    result has student_prompt_length - 1 leading and one trailing dummy row, i.e. the
++    same layout the shared-prompt path produces.
++    """
++    assert teacher_prompt_length > 0 and student_prompt_length > 0
++    start = teacher_prompt_length - 1
++    seg_ids = teacher_ids[start : start + response_length]
++    seg_logprobs = teacher_logprobs[start : start + response_length]
++    if seg_ids.shape[0] != response_length:
++        raise ValueError(
++            f"teacher output has {teacher_ids.shape[0]} rows, expected at least "
++            f"{teacher_prompt_length - 1 + response_length} (teacher_prompt_length={teacher_prompt_length}, "
++            f"response_length={response_length})."
++        )
++    head = student_prompt_length - 1
++    tail_shape = tuple(seg_ids.shape[1:])
++    ids = torch.cat(
++        [seg_ids.new_zeros((head, *tail_shape)), seg_ids, seg_ids.new_zeros((1, *tail_shape))], dim=0
++    )
++    logprobs = torch.cat(
++        [seg_logprobs.new_zeros((head, *tail_shape)), seg_logprobs, seg_logprobs.new_zeros((1, *tail_shape))],
++        dim=0,
++    )
++    return ids, logprobs
++
++
++def _decode_gar_rle_mask(mask_rle: Any) -> np.ndarray | None:
++    if not mask_rle:
++        return None
++    if isinstance(mask_rle, str):
++        mask_rle = json.loads(mask_rle)
++    if isinstance(mask_rle, list):
++        if len(mask_rle) != 1:
++            return None
++        mask_rle = mask_rle[0]
++    if not isinstance(mask_rle, dict):
++        return None
++    from pycocotools import mask as mask_utils
++
++    rle = dict(mask_rle)
++    if isinstance(rle.get("counts"), str):
++        rle["counts"] = rle["counts"].encode("utf-8")
++    mask = mask_utils.decode(rle)
++    if mask.ndim == 3:
++        mask = mask[..., 0]
++    return mask.astype(np.uint8)
++
++
++def _gar_region_mask_to_pixel_values(
++    image: Any,
++    mask_rle: Any,
++    pixel_values: torch.Tensor,
++    image_grid_thw: torch.Tensor | None,
++    processor: Any,
++) -> torch.Tensor | None:
++    if pixel_values is None or not isinstance(image, Image.Image):
++        return None
++
++    no_prompt = 5
++    if isinstance(mask_rle, str):
++        mask_rle = json.loads(mask_rle) if mask_rle else None
++    if isinstance(mask_rle, list) and mask_rle and isinstance(mask_rle[0], dict) and "prompt_id" in mask_rle[0]:
++        regions = [(int(item["prompt_id"]), _decode_gar_rle_mask(item["rle"])) for item in mask_rle]
++    else:
++        regions = [(1, _decode_gar_rle_mask(mask_rle))]
++    if any(mask is None for _, mask in regions):
++        return None
++    filled = np.full((image.height, image.width), -1, dtype=np.int16)
++    for prompt_id, mask in regions:
++        if mask.shape[:2] != (image.height, image.width):
++            mask = np.array(Image.fromarray(mask).resize(image.size, Image.NEAREST), dtype=np.uint8)
++        filled[(filled == -1) & mask.astype(bool)] = prompt_id
++    filled[filled == -1] = no_prompt
++    filled = filled.astype(np.uint8)
++
++    patch = getattr(getattr(processor, "image_processor", None), "patch_size", 16)
++    if image_grid_thw is not None:
++        grid = image_grid_thw[0].detach().cpu().tolist()
++        target_wh = (int(grid[2]) * patch, int(grid[1]) * patch)
++    else:
++        target_wh = image.size
++    mask_img = Image.fromarray(filled).resize(target_wh, Image.NEAREST)
++
++    image_processor = getattr(processor, "image_processor", None)
++    if image_processor is not None:
++        try:
++            processed = image_processor(images=[mask_img], do_resize=False, return_tensors="pt")
++            mask_values = dict(processed).get("pixel_values")
++            if mask_values is not None:
++                return mask_values.to(dtype=pixel_values.dtype)
++        except TypeError:
++            pass
++
++    arr = np.asarray(mask_img, dtype=np.float32)
++    flat = arr.reshape(-1)[: int(pixel_values.numel())].reshape(pixel_values.shape)
++    flat = (flat / 255.0) * 2.0 - 1.0
++    return torch.as_tensor(flat, dtype=pixel_values.dtype)
++
++
+ class AgentLoopMetrics(BaseModel):
+     """Agent loop performance metrics."""
+ 
+@@ -140,6 +250,18 @@ class AgentLoopOutput(BaseModel):
+             output["extra_fields"].pop("teacher_ids", None),
+             output["extra_fields"].pop("teacher_logprobs", None),
+         )
++        # Independent teacher prefix (Option B): the teacher sequence was
++        # (teacher_prompt_ids + response_ids), whose prompt length differs from
++        # the student's. Re-lay the teacher rows onto the student sequence layout.
++        teacher_prompt_length = output["extra_fields"].pop("teacher_prompt_length", None)
++        if teacher_ids is not None and teacher_logprobs is not None and teacher_prompt_length is not None:
++            teacher_ids, teacher_logprobs = _align_independent_teacher_outputs(
++                teacher_ids,
++                teacher_logprobs,
++                teacher_prompt_length=int(teacher_prompt_length),
++                student_prompt_length=output["prompts"].size(0),
++                response_length=output["responses"].size(0),
++            )
+         if teacher_ids is not None:
+             output["teacher_ids"] = teacher_ids
+         if teacher_logprobs is not None:
+@@ -833,15 +955,38 @@ class AgentLoopWorker:
+             # TODO(wuxibin): remove padding and use tensordict.
+             from verl.experimental.teacher_loop.teacher_manager import _pad_teacher_outputs
+ 
+-            teacher_ids, teacher_logprobs = _pad_teacher_outputs(
+-                teacher_ids,
+-                teacher_logprobs,
+-                prompt_width=prompt_output["input_ids"].shape[1],
+-                response_width=response_output["input_ids"].shape[1],
+-                prompt_length=len(output.prompt_ids),
+-                response_length=len(output.response_ids),
+-                pad_token_id=self.tokenizer.pad_token_id,
+-            )
++            # Independent teacher prefix (Option B): the teacher sequence was
++            # (teacher_prompt_ids + response_ids), whose prompt length differs from
++            # the student's. Re-lay the teacher rows onto the student sequence
++            # layout, then pad into the student window as in the shared-prompt path.
++            teacher_prompt_length = output.extra_fields.pop("teacher_prompt_length", None)
++            if teacher_prompt_length is not None:
++                teacher_ids, teacher_logprobs = _align_independent_teacher_outputs(
++                    teacher_ids,
++                    teacher_logprobs,
++                    teacher_prompt_length=int(teacher_prompt_length),
++                    student_prompt_length=len(output.prompt_ids),
++                    response_length=len(output.response_ids),
++                )
++                teacher_ids, teacher_logprobs = _pad_teacher_outputs(
++                    teacher_ids,
++                    teacher_logprobs,
++                    prompt_width=prompt_output["input_ids"].shape[1],
++                    response_width=response_output["input_ids"].shape[1],
++                    prompt_length=len(output.prompt_ids),
++                    response_length=len(output.response_ids),
++                    pad_token_id=self.tokenizer.pad_token_id,
++                )
++            else:
++                teacher_ids, teacher_logprobs = _pad_teacher_outputs(
++                    teacher_ids,
++                    teacher_logprobs,
++                    prompt_width=prompt_output["input_ids"].shape[1],
++                    response_width=response_output["input_ids"].shape[1],
++                    prompt_length=len(output.prompt_ids),
++                    response_length=len(output.response_ids),
++                    pad_token_id=self.tokenizer.pad_token_id,
++                )
+ 
+         return _InternalAgentLoopOutput(
+             prompt_ids=prompt_output["input_ids"],
+@@ -873,6 +1018,26 @@ class AgentLoopWorker:
+         images = multi_modal_data.get("images")
+         videos = multi_modal_data.get("videos")
+         audios = multi_modal_data.get("audios")
++        gar_global_mask_values = None
++        gar_bboxes = None
++        gar_full_mask = False
++        gar_region_rle = None
++        gar_items = None
++        if images and isinstance(images[0], dict):
++            gar_items = images
++            images = [item.get("image") for item in gar_items]
++            masks = [item.get("global_mask_values") for item in gar_items if item.get("global_mask_values") is not None]
++            if masks:
++                gar_global_mask_values = torch.cat([torch.as_tensor(mask) for mask in masks], dim=0)
++            gar_full_mask = any(item.get("gar_mask_mode") == "full" for item in gar_items)
++            for item in gar_items:
++                if item.get("gar_mask_mode") == "region_rle":
++                    gar_region_rle = item.get("gar_mask_rle")
++                    break
++            bbox_list = [item.get("bboxes") or {} for item in gar_items]
++            # Keep one bbox placeholder per sample/image. Whole-image GAR rows
++            # have no ROI token, but the GAR wrapper indexes bboxes by batch row.
++            gar_bboxes = bbox_list
+         current_text = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True)
+ 
+         multi_modal_inputs = build_multimodal_processor_inputs(
+@@ -895,6 +1060,39 @@ class AgentLoopWorker:
+         if image_grid_thw is not None:
+             images_seqlens = torch.repeat_interleave(image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0])
+             multi_modal_inputs["images_seqlens"] = images_seqlens
++        if gar_global_mask_values is None and gar_full_mask and multi_modal_inputs.get("pixel_values") is not None:
++            gar_global_mask_values = torch.full_like(multi_modal_inputs["pixel_values"], -1.0)
++        if (
++            gar_global_mask_values is None
++            and gar_region_rle is not None
++            and images
++            and multi_modal_inputs.get("pixel_values") is not None
++        ):
++            gar_global_mask_values = _gar_region_mask_to_pixel_values(
++                images[0],
++                gar_region_rle,
++                multi_modal_inputs["pixel_values"],
++                image_grid_thw,
++                self.processor,
++            )
++        # Skip-mask (whole-image) GAR rows carry no mask. To let region and
++        # whole-image samples share one micro-batch, always emit
++        # global_mask_values with the SAME row count as pixel_values. Whole-image
++        # rows use a +1.0 sentinel: it maps to mask_value==prompt_numbers, so the
++        # mask-valid indicator is all-zero. The GAR wrapper then zeros out these
++        # rows AFTER mask_patch_embed (nonzero bias) to give a true skip.
++        if (
++            gar_global_mask_values is None
++            and gar_items
++            and multi_modal_inputs.get("pixel_values") is not None
++        ):
++            gar_global_mask_values = torch.full_like(multi_modal_inputs["pixel_values"], 1.0)
++        if gar_global_mask_values is not None:
++            multi_modal_inputs["global_mask_values"] = gar_global_mask_values
++        if gar_bboxes is not None:
++            multi_modal_inputs["bboxes"] = gar_bboxes
++        if images is not None:
++            multi_modal_inputs["sample_image_counts"] = torch.tensor([len(images)], dtype=torch.long)
+         return multi_modal_inputs
+ 
+     def _compute_position_ids(
+@@ -925,11 +1123,15 @@ class AgentLoopWorker:
+             multi_modal_kwargs["mm_token_type_ids"] = mm_token_type_ids
+ 
+         # Model's get_rope_index has been dynamically bind to the processor.
+-        vision_position_ids, _ = self.processor.get_rope_index(
+-            input_ids=input_ids,
+-            attention_mask=attention_mask,
+-            **multi_modal_kwargs,
+-        )
++        try:
++            vision_position_ids, _ = self.processor.get_rope_index(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                **multi_modal_kwargs,
++            )
++        except (AttributeError, ValueError, TypeError) as exc:
++            logger.warning("Failed to compute multimodal position ids, fallback to 1D positions: %s", exc)
++            return compute_position_id_with_mask(attention_mask)
+         vision_position_ids = vision_position_ids.transpose(0, 1)  # (3, 1, seq_len) => (1, 3, seq_len)
+ 
+         valid_mask = attention_mask[0].bool()
+@@ -1019,9 +1221,44 @@ class AgentLoopWorker:
+                 if routing_value is not None:
+                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
+                     routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
++
++            # GAR dual-channel: if the student rollout stashed a mask-aware vLLM
++            # image dict list (region samples), forward the teacher with the SAME
++            # mask context by overriding multi_modal_data["images"]. Whole-image
++            # samples never set this, so their base teacher keeps plain PIL images
++            # and never receives unknown mask keys.
++            teacher_multi_modal_data = output.multi_modal_data
++            gar_teacher_image_data = output.extra_fields.get("gar_teacher_image_data")
++            if gar_teacher_image_data is not None:
++                teacher_multi_modal_data = dict(output.multi_modal_data or {})
++                teacher_multi_modal_data["images"] = gar_teacher_image_data
++            elif teacher_multi_modal_data and isinstance(teacher_multi_modal_data.get("images"), list):
++                images = teacher_multi_modal_data.get("images")
++                if images and isinstance(images[0], dict):
++                    teacher_multi_modal_data = dict(teacher_multi_modal_data)
++                    teacher_multi_modal_data["images"] = [item.get("image") for item in images]
++
++            # Independent teacher prefix (Option B): the student rolled out with
++            # its own (crop) prompt, but the teacher must be scored on its OWN
++            # prompt prefix + the student's response tokens. When the agent loop
++            # stashed teacher_prompt_ids, use it as the teacher sequence prefix
++            # and its own teacher multi_modal_data (GAR mask+ROI image dict).
++            teacher_prompt_ids = output.extra_fields.get("teacher_prompt_ids")
++            if teacher_prompt_ids is not None:
++                teacher_sequence_ids = list(teacher_prompt_ids) + list(response_ids)
++                teacher_mm_images = output.extra_fields.get("teacher_multi_modal_images")
++                if teacher_mm_images is not None:
++                    teacher_multi_modal_data = dict(output.multi_modal_data or {})
++                    teacher_multi_modal_data["images"] = teacher_mm_images
++                # Record the teacher prompt length so postprocess slices the
++                # response segment from the teacher's own prefix (not the student's).
++                output.extra_fields["teacher_prompt_length"] = len(teacher_prompt_ids)
++            else:
++                teacher_sequence_ids = prompt_ids + response_ids
++
+             teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+-                sequence_ids=prompt_ids + response_ids,
+-                multi_modal_data=output.multi_modal_data,
++                sequence_ids=teacher_sequence_ids,
++                multi_modal_data=teacher_multi_modal_data,
+                 mm_processor_kwargs=output.mm_processor_kwargs,
+                 routing_key=routing_key,
+             )
+@@ -1100,7 +1337,12 @@ class AgentLoopWorker:
+             "max_global_steps",
+             "extras",
+         }
+-        all_keys = set(key for input_item in inputs for key in input_item.extra_fields) | default_extra_keys
++        transient_extra_keys = {"gar_teacher_image_data"}
++        all_keys = (
++            set(key for input_item in inputs for key in input_item.extra_fields)
++            - transient_extra_keys
++            | default_extra_keys
++        )
+         for key in all_keys:
+             temp_arr = np.empty(len(inputs), dtype=object)
+             temp_arr[:] = [input.extra_fields.get(key) for input in inputs]
+diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
+index dda94de5..a022d8e6 100644
+--- a/verl/experimental/agent_loop/single_turn_agent_loop.py
++++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
+@@ -24,6 +24,139 @@ from verl.workers.rollout.replica import TokenOutput
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
++# GAR dual-channel (mask/ROI image-dict) is a samtok extension for the GAR vLLM
++# plugin. Plain Qwen students/teachers must NOT receive image dicts (their
++# Qwen3VLProcessor rejects the {"image":..., "gar_mask_mode":...} form). Gate it
++# behind an env flag; default OFF so a stock Qwen crop student runs the vanilla
++# PIL-image path. Set VERL_GAR_DUAL_CHANNEL=1 for the GAR-arch student runs.
++_GAR_DUAL_CHANNEL = os.getenv("VERL_GAR_DUAL_CHANNEL", "0").lower() in ("1", "true", "yes")
++
++# Independent teacher prefix (Option B): student and teacher have DIFFERENT
++# prompts. The dataset row carries a `teacher_prompt` (JSON chat messages) and a
++# `teacher_image` (path) for region samples. The student rolls out with its own
++# crop prompt; the teacher is scored on (teacher_prompt_ids + response_ids) with
++# its own GAR mask+ROI image dict. Distillation aligns ONLY on the shared
++# response segment. Default OFF -> the teacher shares the student prompt.
++_TEACHER_INDEPENDENT_PROMPT = os.getenv("VERL_TEACHER_INDEPENDENT_PROMPT", "0").lower() in ("1", "true", "yes")
++
++# The teacher prompt embeds <ObjectN> ROI placeholders that only exist in the
++# TEACHER tokenizer (a naked-vocab student BPE-splits them, so the teacher's
++# feature replay never finds its crop ids). When set, the teacher prompt is
++# tokenized with the processor loaded from this path instead of the student's.
++_TEACHER_PROCESSOR_PATH = os.getenv("VERL_TEACHER_PROCESSOR_PATH", "")
++_TEACHER_PROCESSOR = None
++
++# Students SFT'd by swift with add_non_thinking_prefix=False never saw the empty
++# think block that the Qwen3.5 chat template appends to the generation prompt,
++# so it is stripped from the STUDENT prompt only (the GAR teacher was trained
++# with it and keeps it).
++_STUDENT_STRIP_EMPTY_THINK = os.getenv("VERL_STUDENT_STRIP_EMPTY_THINK", "0").lower() in ("1", "true", "yes")
++_EMPTY_THINK = "<think>\n\n</think>\n\n"
++
++
++def _strip_empty_think(prompt_ids, tokenizer):
++    suffix = tokenizer.encode(_EMPTY_THINK, add_special_tokens=False)
++    if list(prompt_ids[-len(suffix) :]) != suffix:
++        raise ValueError(f"student prompt does not end with the empty think block {suffix}: {list(prompt_ids[-8:])}")
++    return prompt_ids[: -len(suffix)]
++
++
++def _get_teacher_processor():
++    global _TEACHER_PROCESSOR
++    if _TEACHER_PROCESSOR is None and _TEACHER_PROCESSOR_PATH:
++        from transformers import AutoProcessor
++
++        _TEACHER_PROCESSOR = AutoProcessor.from_pretrained(_TEACHER_PROCESSOR_PATH, trust_remote_code=True)
++    return _TEACHER_PROCESSOR
++
++
++def _check_teacher_roi_ids(teacher_prompt_ids, bboxes):
++    """Every ROI bbox key must appear in the teacher prompt ids, otherwise the
++    teacher server silently skips feature replay and scores without the ROI."""
++    if not bboxes:
++        return
++    ids = list(teacher_prompt_ids)
++    counts = {key: ids.count(int(key)) for key in bboxes}
++    if not all(counts.values()):
++        raise ValueError(
++            f"teacher ROI token ids missing from teacher_prompt_ids (bbox key -> count): {counts}. "
++            "Tokenize the teacher prompt with the teacher tokenizer (VERL_TEACHER_PROCESSOR_PATH) "
++            "and key bboxes by the teacher's <ObjectN> ids."
++        )
++
++
++# --- GAR mask/region channel (samtok) -------------------------------------
++# The GAR vLLM plugin (`vllm_gar_qwen35`) needs the mask + ROI carried inside
++# each image item as a dict: {"image": PIL, "global_mask_values": ndarray,
++# "bboxes": {str(object_token_id): [x1,y1,x2,y2]}}. verl otherwise assumes
++# images == list[PIL.Image] (needed by the HF processor path). We therefore run
++# a DUAL CHANNEL: tokenization still uses the plain PIL list, while the vLLM
++# request uses a dict list built from per-sample non-tensor fields. The dict
++# list is stashed in output.extra_fields so teacher scoring can reuse it.
++# Only samples whose data_source routes to a GAR (mask-aware) teacher get the
++# dict; whole-image samples routed to a plain base teacher keep the PIL list so
++# the base teacher never receives unknown mask keys.
++GAR_MASK_FIELD = "global_mask_values"
++GAR_BBOX_FIELD = "bboxes"
++GAR_MASK_MODE_FIELD = "gar_mask_mode"
++GAR_MASK_RLE_FIELD = "gar_mask_rle"
++
++
++def _decode_gar_mask_fields(kwargs: dict[str, Any]):
++    """Return (global_mask_values ndarray|None, bboxes dict) from sample kwargs.
++
++    Values are the parquet-encoded forms produced by build_mopd_mixed.py:
++    global_mask_values = {"shape","dtype","data"}; bboxes = json string.
++    Decoding is done lazily here so verl core has no hard dependency on the
++    builder module (import guarded).
++    """
++    gmv_cell = kwargs.get(GAR_MASK_FIELD)
++    bbox_cell = kwargs.get(GAR_BBOX_FIELD)
++    mask_mode = kwargs.get(GAR_MASK_MODE_FIELD)
++    mask_rle = kwargs.get(GAR_MASK_RLE_FIELD)
++    if hasattr(mask_mode, "item"):
++        mask_mode = mask_mode.item()
++    if hasattr(mask_rle, "item"):
++        mask_rle = mask_rle.item()
++    if gmv_cell is None and bbox_cell is None and not mask_mode and not mask_rle:
++        return None, {}, None, None
++    import json as _json
++
++    import numpy as _np
++
++    gmv = None
++    if gmv_cell is not None:
++        if isinstance(gmv_cell, _np.ndarray):
++            gmv = gmv_cell
++        elif isinstance(gmv_cell, dict) and "data" in gmv_cell:
++            shape = tuple(gmv_cell["shape"])
++            dtype = gmv_cell.get("dtype", "float32")
++            gmv = _np.frombuffer(gmv_cell["data"], dtype=dtype).reshape(shape).copy()
++
++    bboxes = {}
++    if bbox_cell is not None and bbox_cell != "":
++        bboxes = bbox_cell if isinstance(bbox_cell, dict) else _json.loads(bbox_cell)
++    return gmv, bboxes, mask_mode, mask_rle
++
++
++def _build_gar_image_data(images, gmv, bboxes, mask_mode=None, mask_rle=None):
++    """Pack a GAR vLLM image dict list: each image carries mask + bboxes."""
++    if not images:
++        return None
++    out = []
++    for img in images:
++        item = {"image": img}
++        if gmv is not None:
++            item["global_mask_values"] = gmv
++        if mask_mode:
++            item["gar_mask_mode"] = mask_mode
++        if mask_rle:
++            item["gar_mask_rle"] = mask_rle
++        if bboxes:
++            item["bboxes"] = bboxes
++        out.append(item)
++    return out
++
+ 
+ @register("single_turn_agent")
+ class SingleTurnAgentLoop(AgentLoopBase):
+@@ -47,6 +180,36 @@ class SingleTurnAgentLoop(AgentLoopBase):
+         audios = multi_modal_data.get("audios")
+         mm_processor_kwargs = self._get_mm_processor_kwargs(audios)
+ 
++        # 1b. GAR dual-channel: if this sample carries a mask/ROI, build a vLLM
++        # image dict list (image + global_mask_values + bboxes). tokenization
++        # below still uses the plain PIL `images` list.
++        gar_gmv, gar_bboxes, gar_mask_mode, gar_mask_rle = _decode_gar_mask_fields(kwargs)
++        # Whole-image (skip-mask) GAR samples carry no mask/ROI, so
++        # _decode_gar_mask_fields returns all-None. But when a region sample and a
++        # whole sample share one training micro-batch, extract_multi_modal_inputs
++        # cats pixel_values over ALL samples while global_mask_values is only
++        # emitted for region samples -> row-count mismatch at the mask branch.
++        # Tag whole-image GAR samples with a "skip" mask mode so the student side
++        # still builds a GAR image dict; _compute_multi_modal_inputs then emits a
++        # per-sample skip sentinel global_mask_values aligned to pixel rows.
++        route_ds = kwargs.get("data_source")
++        if hasattr(route_ds, "item"):
++            route_ds = route_ds.item()
++        if not _GAR_DUAL_CHANNEL:
++            # Plain Qwen student path: never wrap images in mask/ROI dicts.
++            gar_gmv, gar_bboxes, gar_mask_mode, gar_mask_rle = None, {}, None, None
++            gar_image_data = None
++        else:
++            is_gar_sample = (
++                gar_gmv is not None
++                or gar_mask_mode
++                or gar_mask_rle
++                or route_ds in ("region", "wholeimage")
++            )
++            if is_gar_sample and not gar_mask_mode and gar_gmv is None and not gar_mask_rle:
++                gar_mask_mode = "skip"
++            gar_image_data = _build_gar_image_data(images, gar_gmv, gar_bboxes, gar_mask_mode, gar_mask_rle)
++
+         # 2. apply chat template and tokenize
+         use_continuous_token = self.enable_continuous_token and not multi_modal_data
+         if use_continuous_token:
+@@ -59,6 +222,8 @@ class SingleTurnAgentLoop(AgentLoopBase):
+                 audios=audios,
+                 mm_processor_kwargs=mm_processor_kwargs,
+             )
++            if _STUDENT_STRIP_EMPTY_THINK:
++                prompt_ids = _strip_empty_think(prompt_ids, self.tokenizer)
+ 
+         # 3. generate sequences
+         metrics = {}
+@@ -68,7 +233,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
+                 request_id=request_id,
+                 prompt_ids=prompt_ids,
+                 sampling_params=sampling_params,
+-                image_data=images,
++                image_data=gar_image_data if gar_image_data is not None else images,
+                 audio_data=audios,
+                 video_data=videos,
+                 mm_processor_kwargs=mm_processor_kwargs,
+@@ -92,6 +257,15 @@ class SingleTurnAgentLoop(AgentLoopBase):
+             response_mask = [1] * len(output.token_ids)
+             response_logprobs = output.log_probs
+ 
++        student_multi_modal_data = multi_modal_data
++        if gar_image_data is not None and (gar_gmv is not None or gar_mask_mode):
++            # For region samples this carries the real mask; for whole-image
++            # (gar_mask_mode == "skip") it carries only the skip tag so the
++            # student's _compute_multi_modal_inputs emits a per-sample skip
++            # sentinel global_mask_values aligned to that sample's pixel rows.
++            student_multi_modal_data = dict(multi_modal_data or {})
++            student_multi_modal_data["images"] = gar_image_data
++
+         output: AgentLoopOutput = AgentLoopOutput(
+             prompt_ids=prompt_ids,
+             response_ids=response_ids[: self.response_length],
+@@ -102,7 +276,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
+                 if output.routed_experts is not None
+                 else None
+             ),
+-            multi_modal_data=multi_modal_data,
++            multi_modal_data=student_multi_modal_data,
+             mm_processor_kwargs=mm_processor_kwargs,
+             num_turns=2,
+             metrics=metrics,
+@@ -112,4 +286,139 @@ class SingleTurnAgentLoop(AgentLoopBase):
+         # keeping the schema consistent with tool_agent_loop
+         output.extra_fields.update({"turn_scores": [], "tool_rewards": []})
+ 
++        # GAR: expose the vLLM mask/ROI image dict list to teacher scoring so the
++        # GAR (mask-aware) teacher is forwarded with the same mask context. Only
++        # set when this sample actually carries a mask; whole-image samples leave
++        # this unset so the base teacher keeps the plain PIL images path.
++        route = kwargs.get("data_source")
++        if hasattr(route, "item"):
++            route = route.item()
++        if gar_image_data is not None and (gar_gmv is not None or gar_mask_mode) and route == "region":
++            output.extra_fields["gar_teacher_image_data"] = gar_image_data
++
++        # Independent teacher prefix (Option B): stash the teacher's OWN prompt
++        # token ids + teacher multi_modal_data so _compute_teacher_logprobs can
++        # forward the teacher on (teacher_prompt_ids + response_ids) with the GAR
++        # mask+ROI image, while the student rolled out with its crop prompt. Only
++        # region samples carry teacher_prompt; whole-image keeps the shared path.
++        if _TEACHER_INDEPENDENT_PROMPT:
++            teacher_prompt_cell = kwargs.get("teacher_prompt")
++            if hasattr(teacher_prompt_cell, "item"):
++                teacher_prompt_cell = teacher_prompt_cell.item()
++            if teacher_prompt_cell:
++                import json as _json
++
++                # The student path may have zeroed gar_gmv/gar_mask_mode (plain
++                # Qwen crop student). The teacher STILL needs the GAR mask+ROI, so
++                # re-decode the raw mask fields here independently of the student
++                # dual-channel gate.
++                t_gmv, t_bboxes, t_mask_mode, t_mask_rle = _decode_gar_mask_fields(kwargs)
++                teacher_messages = (
++                    _json.loads(teacher_prompt_cell)
++                    if isinstance(teacher_prompt_cell, str)
++                    else list(teacher_prompt_cell)
++                )
++                teacher_image_cell = kwargs.get("teacher_image")
++                if hasattr(teacher_image_cell, "item"):
++                    teacher_image_cell = teacher_image_cell.item()
++                # Load the teacher-side image (full image; the mask carries the region).
++                # IMPORTANT: honor the per-image ``max_pixels``/``min_pixels`` cap the
++                # same way the student path does via ``qwen_vl_utils.process_vision_info``.
++                # Opening the raw PIL and feeding it straight to the processor skips the
++                # Qwen smart-resize, so large source images (e.g. 4032x3024) explode to
++                # >8000 vision tokens and trip ``rollout.prompt_length``. We mirror the
++                # smart-resize here using the max_pixels recorded on the student image
++                # dict so teacher and student see an identically-resized image.
++                teacher_pil = None
++                teacher_source_pil = None
++                if teacher_image_cell:
++                    from PIL import Image as _Image
++
++                    teacher_pil = _Image.open(teacher_image_cell).convert("RGB")
++                    teacher_source_pil = teacher_pil
++                    # Default to the builder's pixel caps so a large source image
++                    # is ALWAYS smart-resized, even when the per-image meta cannot
++                    # be read off ``kwargs['images']`` (at runtime those elements
++                    # may be numpy-wrapped rather than plain dicts). Without this
++                    # fallback smart_resize uses its huge default max_pixels and a
++                    # 4032x3024 teacher image explodes to >8000 vision tokens,
++                    # tripping rollout.prompt_length.
++                    _mp, _mnp = 4352 * 32 * 32, 4 * 32 * 32
++
++                    def _unwrap(_x):
++                        # numpy void / 0-d array / object wrapper -> python value
++                        for _ in range(3):
++                            if hasattr(_x, "item"):
++                                try:
++                                    _x = _x.item()
++                                    continue
++                                except Exception:
++                                    break
++                            break
++                        return _x
++
++                    def _read_meta(_m):
++                        _m = _unwrap(_m)
++                        if isinstance(_m, dict):
++                            return _m.get("max_pixels"), _m.get("min_pixels")
++                        # numpy structured void exposes fields by name
++                        try:
++                            return _m["max_pixels"], _m["min_pixels"]
++                        except Exception:
++                            return None, None
++
++                    try:
++                        _images_meta = kwargs.get("images")
++                        if _images_meta is not None and len(_images_meta) > 0:
++                            _cmp, _cmnp = _read_meta(_images_meta[0])
++                            if _cmp is not None:
++                                _mp = int(_cmp)
++                            if _cmnp is not None:
++                                _mnp = int(_cmnp)
++                    except Exception:
++                        pass
++                    try:
++                        from qwen_vl_utils.vision_process import smart_resize as _smart_resize
++
++                        _patch = getattr(
++                            getattr(self.processor, "image_processor", None), "patch_size", 16
++                        )
++                        _factor = int(_patch) * 2
++                        _W, _H = teacher_pil.size
++                        _rh, _rw = _smart_resize(
++                            _H, _W, factor=_factor, min_pixels=int(_mnp), max_pixels=int(_mp)
++                        )
++                        teacher_pil = teacher_pil.resize((_rw, _rh))
++                    except Exception:
++                        logger.warning("teacher image smart_resize failed; using raw PIL", exc_info=True)
++                teacher_images = [teacher_pil] if teacher_pil is not None else images
++                student_processor = self.processor
++                self.processor = _get_teacher_processor() or student_processor
++                try:
++                    teacher_prompt_ids = await self.apply_chat_template(
++                        teacher_messages,
++                        images=teacher_images,
++                        videos=None,
++                        audios=None,
++                        mm_processor_kwargs=mm_processor_kwargs,
++                    )
++                finally:
++                    self.processor = student_processor
++                _check_teacher_roi_ids(teacher_prompt_ids, t_bboxes)
++                # Teacher forward needs the mask+ROI dict on the TEACHER image.
++                gar_teacher_image_data = _build_gar_image_data(
++                    # vLLM GAR paints masks at source resolution, then resizes
++                    # the painted image once, as in SFT. Keep the source image
++                    # here while tokenizing on the smart-resized image above.
++                    [teacher_source_pil]
++                    if os.getenv("VERL_TEACHER_BACKEND") == "vllm" and teacher_source_pil is not None
++                    else teacher_images,
++                    t_gmv, t_bboxes, t_mask_mode, t_mask_rle
++                )
++                output.extra_fields["teacher_prompt_ids"] = teacher_prompt_ids
++                if gar_teacher_image_data is not None:
++                    output.extra_fields["teacher_multi_modal_images"] = gar_teacher_image_data
++                else:
++                    output.extra_fields["teacher_multi_modal_images"] = teacher_images
++
+         return output
+diff --git a/verl/experimental/teacher_loop/teacher_manager.py b/verl/experimental/teacher_loop/teacher_manager.py
+index 1fdb1d6a..59e68c36 100644
+--- a/verl/experimental/teacher_loop/teacher_manager.py
++++ b/verl/experimental/teacher_loop/teacher_manager.py
+@@ -49,11 +49,17 @@ def _get_teacher_sampling_params(
+             teacher_model_config.inference.temperature,
+         )
+     num_logprobs = distillation_loss_config.topk if distillation_loss_config.loss_settings.use_topk else 0
+-    return {
++    params = {
+         "max_tokens": 1,
+         "temperature": 1.0,
+         "prompt_logprobs": num_logprobs,
+     }
++    if teacher_model_config.inference.name == "vllm":
++        # Distillation only consumes token IDs and logprobs. Decoding every
++        # prompt position's top-K candidates serializes millions of tokenizer
++        # calls in the vLLM output loop without contributing to the loss.
++        params["detokenize"] = False
++    return params
+ 
+ 
+ def _pad_teacher_outputs(
+@@ -68,6 +74,18 @@ def _pad_teacher_outputs(
+     # TODO(wuxibin): remove padding and use tensordict.
+     left_pad_size = prompt_width - prompt_length
+     right_pad_size = response_width - response_length
++    # F.pad silently TRUNCATES on a negative pad. That desyncs the padded
++    # teacher length from prompt_width+response_width and breaks the batch-level
++    # nested offsets fed to the distillation loss (shape[:2] assert). Guard here
++    # with an explicit, actionable error instead of a bare downstream assert.
++    if left_pad_size < 0 or right_pad_size < 0:
++        raise ValueError(
++            "teacher output does not fit the student rollout window: "
++            f"prompt_width={prompt_width} prompt_length={prompt_length} "
++            f"response_width={response_width} response_length={response_length} "
++            f"(left_pad={left_pad_size}, right_pad={right_pad_size}). "
++            f"teacher_ids.shape={tuple(teacher_ids.shape)}."
++        )
+     padding = (0, 0, left_pad_size, right_pad_size)
+     return (
+         F.pad(teacher_ids, padding, value=pad_token_id).unsqueeze(0),
+@@ -95,6 +113,7 @@ class AsyncTeacherLLMServerManager:
+                 f"do not match teacher routing keys {sorted(expected)}."
+             )
+         self.teacher_client: dict[str, LLMServerClient] = teacher_client
++        self._logged_teacher_routes: set[str] = set()
+ 
+     def _resolve_teacher_key(self, routing_key: Optional[str]) -> str:
+         if len(self.teacher_model_configs) == 1:
+@@ -124,6 +143,10 @@ class AsyncTeacherLLMServerManager:
+         teacher_key = self._resolve_teacher_key(routing_key)
+         teacher_model_config = self.teacher_model_configs[teacher_key]
+         client = self.teacher_client[teacher_key]
++        if teacher_key not in self._logged_teacher_routes:
++            logger.info("Teacher route %s -> %s (%s)", teacher_key,
++                        teacher_model_config.model_path, teacher_model_config.inference.name)
++            self._logged_teacher_routes.add(teacher_key)
+         teacher_output = await client.generate(
+             request_id=uuid4().hex,
+             prompt_ids=sequence_ids,
+diff --git a/verl/experimental/teacher_loop/teacher_model.py b/verl/experimental/teacher_loop/teacher_model.py
+index dcb06ca0..b66aa7ff 100644
+--- a/verl/experimental/teacher_loop/teacher_model.py
++++ b/verl/experimental/teacher_loop/teacher_model.py
+@@ -79,10 +79,15 @@ class TeacherModelManager:
+         # placed. Each server backend converts this DictConfig to HFModelConfig
+         # in its own process, so HDFS models are copied into that node's local
+         # cache instead of the controller's local /tmp.
++        model_overrides = {"path": teacher_model_config.model_path}
++        inference_custom = getattr(teacher_model_config.inference, "custom", None) or {}
++        for key in ("trust_remote_code", "external_lib", "override_config", "tokenizer_path", "hf_config_path"):
++            if key in inference_custom:
++                model_overrides[key] = inference_custom[key]
+         model_config = OmegaConf.create(
+             {
+                 "_target_": "verl.workers.config.HFModelConfig",
+-                "path": teacher_model_config.model_path,
++                **model_overrides,
+             }
+         )
+         name_suffix = (teacher_model_config.key or "").replace("/", "_")
+diff --git a/verl/single_controller/base/worker.py b/verl/single_controller/base/worker.py
+index afa3c4e4..32c5e9eb 100644
+--- a/verl/single_controller/base/worker.py
++++ b/verl/single_controller/base/worker.py
+@@ -178,17 +178,25 @@ class Worker(WorkerHelper):
+             get_visible_devices_keyword().upper(),
+         ]
+ 
+-    def __init__(self, cuda_visible_devices=None) -> None:
++    def __init__(self, cuda_visible_devices=None, extra_env_vars=None) -> None:
+         """Initialize the worker with environment settings and device configuration.
+ 
+         Args:
+             cuda_visible_devices (str, optional):
+                 CUDA visible devices configuration. Defaults to None.
++            extra_env_vars (dict, optional):
++                Extra environment variables to inject before worker bootstrap.
++                This is used by the no-runtime-env launcher path to avoid Ray
++                runtime_env setup while still providing per-actor rank metadata.
+         """
+         # construct a meta from environment variable. Note that the import must be inside the class because
+         # it is executed remotely
+         import os
+ 
++        if extra_env_vars:
++            for key, value in extra_env_vars.items():
++                os.environ[str(key)] = str(value)
++
+         self._setup_env_cuda_visible_devices()
+ 
+         world_size = int(os.environ["WORLD_SIZE"])
+diff --git a/verl/single_controller/ray/base.py b/verl/single_controller/ray/base.py
+index bb6a6043..f9ac8ded 100644
+--- a/verl/single_controller/ray/base.py
++++ b/verl/single_controller/ray/base.py
+@@ -374,6 +374,7 @@ class RayClassWithInitArgs(ClassWithInitArgs):
+         num_gpus=1,
+         sharing_with=None,
+         device_name="cuda",
++        init_kwargs: Optional[dict] = None,
+     ) -> Any:
+         """Create and return a Ray actor with the configured options.
+ 
+@@ -392,7 +393,12 @@ class RayClassWithInitArgs(ClassWithInitArgs):
+             target_node_id = ray.get(sharing_with.get_node_id.remote())
+             visible_devices = ray.get(sharing_with.get_cuda_visible_devices.remote())
+             options = {"scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=target_node_id, soft=False)}
+-            return self.cls.options(**options).remote(*self.args, cuda_visible_devices=visible_devices, **self.kwargs)
++            remote_kwargs = dict(self.kwargs)
++            if init_kwargs:
++                remote_kwargs.update(init_kwargs)
++            return self.cls.options(**options).remote(
++                *self.args, cuda_visible_devices=visible_devices, **remote_kwargs
++            )
+ 
+         options = {
+             "scheduling_strategy": PlacementGroupSchedulingStrategy(
+@@ -412,7 +418,10 @@ class RayClassWithInitArgs(ClassWithInitArgs):
+         # print("cls:", self.cls)
+         # print("args: ", self.args)
+         # print("kwargs: ", self.kwargs)
+-        return self.cls.options(**options).remote(*self.args, **self.kwargs)
++        remote_kwargs = dict(self.kwargs)
++        if init_kwargs:
++            remote_kwargs.update(init_kwargs)
++        return self.cls.options(**options).remote(*self.args, **remote_kwargs)
+ 
+ 
+ class RayWorkerGroup(WorkerGroup):
+@@ -655,7 +664,14 @@ class RayWorkerGroup(WorkerGroup):
+         cia_name = match.group(1) if match else cia_name  # "ActorClass(Obj)" -> "Obj"
+         name = f"{self.name_prefix}{cia_name}_{pg_idx}:{local_rank}"  # e.g. Worker_2:5
+ 
+-        if self.profile_steps and self.device_name == "cuda":
++        disable_runtime_env = os.environ.get("VERL_DISABLE_RAY_RUNTIME_ENV", "0") == "1"
++        worker_init_kwargs = {}
++        if disable_runtime_env:
++            worker_init_kwargs["extra_env_vars"] = env_vars
++            if self.profile_steps and self.device_name == "cuda":
++                logger.warning("Nsight profiling is disabled because VERL_DISABLE_RAY_RUNTIME_ENV=1")
++            ray_cls_with_init.update_options({"name": name})
++        elif self.profile_steps and self.device_name == "cuda":
+             ray_cls_with_init.update_options(
+                 {
+                     "runtime_env": {
+@@ -678,6 +694,7 @@ class RayWorkerGroup(WorkerGroup):
+             use_gpu=self.use_gpu,
+             num_gpus=num_gpus,
+             device_name=self.device_name,
++            init_kwargs=worker_init_kwargs,
+         )
+         self._workers.append(worker)
+         self._worker_names.append(name)
+@@ -1006,8 +1023,8 @@ def create_colocated_worker_cls(class_dict: dict[str, RayClassWithInitArgs]):
+ 
+     # TODO: create a class with customizable name
+     class WorkerDict(worker_cls):
+-        def __init__(self):
+-            super().__init__()
++        def __init__(self, *args, **kwargs):
++            super().__init__(*args, **kwargs)
+             self.worker_dict = {}
+             for key, user_defined_cls in cls_dict.items():
+                 user_defined_cls = _unwrap_ray_remote(user_defined_cls)
+diff --git a/verl/trainer/distillation/fsdp/losses.py b/verl/trainer/distillation/fsdp/losses.py
+index 602d3875..32c62fa0 100644
+--- a/verl/trainer/distillation/fsdp/losses.py
++++ b/verl/trainer/distillation/fsdp/losses.py
+@@ -92,6 +92,16 @@ def compute_forward_kl_topk(
+     - student_mass: (bsz, seqlen/sp_size)
+     - teacher_mass: (bsz, seqlen/sp_size)
+     """
++    loss_config: DistillationLossConfig = config.distillation_loss
++    if loss_config.loss_mode == "reverse_kl_topk":
++        return compute_reverse_kl_topk(
++            student_logits=student_logits,
++            teacher_topk_log_probs=teacher_topk_log_probs,
++            teacher_topk_ids=teacher_topk_ids,
++            config=config,
++            data_format=data_format,
++        )
++
+     assert teacher_topk_log_probs.is_nested and teacher_topk_ids.is_nested
+     teacher_topk_log_probs = teacher_topk_log_probs.values().unsqueeze(0)  # (1, total_nnz, topk)
+     teacher_topk_ids = teacher_topk_ids.values().unsqueeze(0)  # (1, total_nnz, topk)
+@@ -108,11 +118,19 @@ def compute_forward_kl_topk(
+     # log_softmax buffer, enabling long-context (>=64K) where the default
+     # F.log_softmax path OOMs. See ``DistillationLossConfig.use_chunked_topk``
+     # for trade-offs and benchmark numbers.
+-    loss_config: DistillationLossConfig = config.distillation_loss
+     use_chunked_topk = getattr(loss_config, "use_chunked_topk", False)
++    vocab_size = student_logits.shape[-1]
++    # When the requested top-k covers (nearly) the full vocab, torch.topk over the
++    # whole vocab is just a full argsort and the student "top-k ids" are the entire
++    # index set, so every teacher id overlaps by construction. Skip that argsort.
++    full_vocab_topk = teacher_topk_ids.shape[-1] >= vocab_size
++    compute_overlap_metrics = getattr(loss_config, "compute_overlap_metrics", True)
+     if use_chunked_topk:
+-        # log_softmax is monotonic, so topk(logits) == topk(log_softmax(logits)).
+-        student_topk_ids = torch.topk(student_logits, k=teacher_topk_ids.shape[-1], dim=-1).indices
++        if compute_overlap_metrics and not full_vocab_topk:
++            # log_softmax is monotonic, so topk(logits) == topk(log_softmax(logits)).
++            student_topk_ids = torch.topk(student_logits, k=teacher_topk_ids.shape[-1], dim=-1).indices
++        else:
++            student_topk_ids = None
+         student_topk_log_probs = _chunked_topk_log_probs(
+             student_logits,
+             teacher_topk_ids,
+@@ -120,7 +138,10 @@ def compute_forward_kl_topk(
+         )
+     else:
+         student_log_probs = F.log_softmax(student_logits, dim=-1)
+-        student_topk_ids = torch.topk(student_log_probs, k=teacher_topk_ids.shape[-1], dim=-1).indices
++        student_topk_ids = (
++            None if full_vocab_topk or not compute_overlap_metrics
++            else torch.topk(student_log_probs, k=teacher_topk_ids.shape[-1], dim=-1).indices
++        )
+         student_topk_log_probs = torch.gather(student_log_probs, dim=-1, index=teacher_topk_ids)
+     student_mass = student_topk_log_probs.exp().sum(dim=-1)
+     teacher_mass = teacher_topk_log_probs.exp().sum(dim=-1)
+@@ -129,9 +150,33 @@ def compute_forward_kl_topk(
+         teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
+     distillation_losses = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
+ 
++    if not compute_overlap_metrics:
++        return {
++            "distillation_losses": distillation_losses,
++            "student_mass": student_mass,
++            "teacher_mass": teacher_mass,
++        }
++
+     # Diagnostics for tracking teacher/student top-k overlap in OPD, following
+     # "Rethinking On-Policy Distillation of Large Language Models" (arXiv:2604.13016).
+-    overlap_mask = (teacher_topk_ids.unsqueeze(-1) == student_topk_ids.unsqueeze(-2)).any(dim=-1)
++    # The naive overlap_mask = (teacher_ids[...,None] == student_ids[...,None,:]).any(-1)
++    # materializes a [B, T, K, K] boolean tensor, which is O(K^2) and OOMs when K
++    # approaches the full vocab (e.g. K=248088). Compute the per-token overlap with a
++    # sort/searchsorted membership test that is O(K log K) in memory/time instead.
++    K = teacher_topk_ids.shape[-1]
++    LARGE_TOPK_OVERLAP_THRESHOLD = 4096
++    if student_topk_ids is None:
++        # Full-vocab top-k: the student top-k set is the entire vocab, so every
++        # teacher id is trivially in it. Overlap is complete.
++        overlap_mask = torch.ones_like(teacher_topk_ids, dtype=torch.bool)
++    elif K > LARGE_TOPK_OVERLAP_THRESHOLD:
++        # Membership of each teacher id within the student id set, without the K*K buffer.
++        sorted_student_ids, _ = torch.sort(student_topk_ids, dim=-1)
++        pos = torch.searchsorted(sorted_student_ids, teacher_topk_ids)
++        pos = pos.clamp_max(sorted_student_ids.shape[-1] - 1)
++        overlap_mask = torch.gather(sorted_student_ids, dim=-1, index=pos) == teacher_topk_ids
++    else:
++        overlap_mask = (teacher_topk_ids.unsqueeze(-1) == student_topk_ids.unsqueeze(-2)).any(dim=-1)
+     overlap_count = overlap_mask.sum(dim=-1)
+     token_kl = teacher_topk_log_probs.exp() * (teacher_topk_log_probs - student_topk_log_probs)
+     overlap_token_advantage_sum = (-token_kl * overlap_mask).sum(dim=-1)
+@@ -147,3 +192,81 @@ def compute_forward_kl_topk(
+         "overlap_count": overlap_count,
+         "overlap_token_advantage": overlap_token_advantage,
+     }
++
++
++def compute_reverse_kl_topk(
++    student_logits: torch.Tensor,
++    teacher_topk_log_probs: torch.Tensor,
++    teacher_topk_ids: torch.Tensor,
++    config: DistillationConfig,
++    data_format: str,
++) -> dict[str, torch.Tensor]:
++    """Compute truncated reverse KL on the student's top-k support.
++
++    Teacher protocol returns only teacher top-k ids/logprobs. For a student
++    top-k token absent from the teacher top-k set, use ``log_prob_min_clamp``
++    as the teacher log-prob floor so the loss stays finite and missing teacher
++    support is an explicit penalty.
++    """
++    assert teacher_topk_log_probs.is_nested and teacher_topk_ids.is_nested
++    loss_config: DistillationLossConfig = config.distillation_loss
++    teacher_topk_log_probs = teacher_topk_log_probs.values().unsqueeze(0)
++    teacher_topk_ids = teacher_topk_ids.values().unsqueeze(0)
++
++    if get_ulysses_sequence_parallel_world_size() > 1:
++        teacher_topk_log_probs = slice_input_tensor(teacher_topk_log_probs, dim=1)
++        teacher_topk_ids = slice_input_tensor(teacher_topk_ids, dim=1)
++    assert teacher_topk_log_probs.shape[:2] == teacher_topk_ids.shape[:2] == student_logits.shape[:2]
++
++    topk = min(int(teacher_topk_ids.shape[-1]), int(student_logits.shape[-1]))
++    # Avoid materializing [B, T, V] log_softmax (OOM at long context / K=1024).
++    # topk(logits) == topk(log_softmax); then gather log-probs via chunked logsumexp.
++    student_topk_ids = torch.topk(student_logits, k=topk, dim=-1).indices
++    student_topk_log_probs = _chunked_topk_log_probs(
++        student_logits,
++        student_topk_ids,
++        chunk_size=getattr(loss_config, "chunked_topk_chunk_size", 4096),
++    )
++
++    teacher_vocab_oob = teacher_topk_ids >= student_logits.shape[-1]
++    safe_teacher_ids = teacher_topk_ids.masked_fill(teacher_vocab_oob, -1)
++    # Membership of each student top-k id in the teacher top-k set without a [B,T,K,K]
++    # boolean (which is ~5GB at T≈5k, K=1024).
++    sorted_teacher_ids, sort_idx = torch.sort(safe_teacher_ids, dim=-1)
++    pos = torch.searchsorted(sorted_teacher_ids, student_topk_ids)
++    pos = pos.clamp_max(sorted_teacher_ids.shape[-1] - 1)
++    has_match = torch.gather(sorted_teacher_ids, dim=-1, index=pos) == student_topk_ids
++    sorted_teacher_log_probs = torch.gather(teacher_topk_log_probs, dim=-1, index=sort_idx)
++    gathered_teacher_log_probs = torch.gather(sorted_teacher_log_probs, dim=-1, index=pos)
++    floor = loss_config.log_prob_min_clamp if loss_config.log_prob_min_clamp is not None else -30.0
++    teacher_on_student_log_probs = torch.where(
++        has_match,
++        gathered_teacher_log_probs,
++        torch.full_like(gathered_teacher_log_probs, float(floor)),
++    )
++
++    if loss_config.log_prob_min_clamp is not None:
++        student_topk_log_probs = student_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
++        teacher_on_student_log_probs = teacher_on_student_log_probs.clamp_min(loss_config.log_prob_min_clamp)
++
++    student_probs = student_topk_log_probs.exp()
++    distillation_losses = (student_probs * (student_topk_log_probs - teacher_on_student_log_probs)).sum(dim=-1)
++    distillation_losses = distillation_losses.clamp_min(0.0)
++
++    student_mass = student_probs.sum(dim=-1)
++    teacher_mass = teacher_on_student_log_probs.exp().sum(dim=-1)
++    overlap_count = has_match.sum(dim=-1)
++    token_kl = student_probs * (student_topk_log_probs - teacher_on_student_log_probs)
++    overlap_token_advantage_sum = (-token_kl * has_match).sum(dim=-1)
++    overlap_token_advantage = overlap_token_advantage_sum / overlap_count.clamp_min(1)
++    overlap_token_advantage = torch.where(
++        overlap_count > 0, overlap_token_advantage, torch.zeros_like(overlap_token_advantage)
++    )
++
++    return {
++        "distillation_losses": distillation_losses,
++        "student_mass": student_mass,
++        "teacher_mass": teacher_mass,
++        "overlap_count": overlap_count,
++        "overlap_token_advantage": overlap_token_advantage,
++    }
+diff --git a/verl/trainer/distillation/losses.py b/verl/trainer/distillation/losses.py
+index 3467e59e..f6de4682 100644
+--- a/verl/trainer/distillation/losses.py
++++ b/verl/trainer/distillation/losses.py
+@@ -136,7 +136,7 @@ def compute_topk_loss(
+     """
+     match config.strategy:
+         # VeOmni uses FSDP2 internally, so its loss computation is identical to FSDP.
+-        case "fsdp" | "veomni":
++        case "fsdp" | "fsdp2" | "veomni":
+             import verl.trainer.distillation.fsdp.losses as fsdp_losses
+ 
+             distillation_loss_fn = fsdp_losses.compute_forward_kl_topk
+@@ -241,6 +241,13 @@ def distillation_loss(
+     - distillation_metrics: Dictionary of metrics.
+     """
+     assert distillation_config is not None
++    # Pure supervised distillation skips ppo_loss(), which otherwise copies
++    # these engine-provided normalizers. Without them, dynamic microbatches
++    # each receive unit weight instead of equal weight per sequence/token.
++    if all(key in data for key in ("dp_size", "batch_num_tokens", "global_batch_size")):
++        for key in ("dp_size", "batch_num_tokens", "global_batch_size"):
++            config.global_batch_info[key] = data[key]
++        config.global_batch_info["loss_scale_factor"] = getattr(config, "loss_scale_factor", None)
+     loss_config: DistillationLossConfig = distillation_config.distillation_loss
+     distillation_loss_fn = get_distillation_loss_fn(loss_config.loss_mode)
+     distillation_losses, distillation_metrics = distillation_loss_fn(
+@@ -292,11 +299,28 @@ def distillation_loss(
+             loss_agg_mode=loss_agg_mode,
+             **config.global_batch_info,
+         )
++        # For balanced multi-teacher batches, report each source's contribution
++        # with exactly the same global/microbatch/DDP normalization as the loss.
++        if len(distillation_config.teacher_models) > 1 and "data_source" in data and "teacher_mass" in model_output:
++            source_values = data["data_source"]
++            sources = source_values.tolist() if hasattr(source_values, "tolist") else list(source_values)
++            teacher_mass = no_padding_2_padding(model_output["teacher_mass"], data)
++            for source in distillation_config.teacher_models:
++                source_rows = torch.tensor([x == source for x in sources], device=response_mask.device)
++                source_mask = response_mask * source_rows.unsqueeze(-1)
++                for name, values in (("loss_contribution", distillation_losses), ("teacher_mass_contribution", teacher_mass)):
++                    contribution = agg_loss(
++                        loss_mat=values, loss_mask=source_mask, loss_agg_mode=loss_agg_mode,
++                        **config.global_batch_info,
++                    )
++                    distillation_metrics[f"distillation/{source}/{name}"] = Metric(
++                        value=contribution.detach(), aggregation=AggregationType.SUM,
++                    )
+ 
+     return distillation_loss, distillation_metrics
+ 
+ 
+-@register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk"], use_topk=True))  # type: ignore[arg-type]
++@register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk", "reverse_kl_topk"], use_topk=True))  # type: ignore[arg-type]
+ def compute_forward_kl_topk(
+     config: ActorConfig,
+     distillation_config: DistillationConfig,
+@@ -345,6 +369,13 @@ def compute_forward_kl_topk(
+     # Log amount of mass in the top-k log probabilities for both student and teacher.
+     student_mass = student_mass[response_mask_bool]
+     teacher_mass = teacher_mass[response_mask_bool]
++    # A probability mass > 1 means teacher rows are misaligned with the student
++    # response (e.g. an all-zero padding row landed on a response position).
++    if teacher_mass.numel() > 0 and teacher_mass.max().item() > 1.05:
++        raise ValueError(
++            f"teacher top-k mass {teacher_mass.max().item():.3f} > 1 on response tokens: "
++            "teacher_logprobs are not aligned with the student response positions."
++        )
+     distillation_metrics = {
+         "distillation/student_mass": student_mass.mean().item(),
+         "distillation/student_mass_min": Metric(AggregationType.MIN, student_mass.min()),
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 8e262709..8a244181 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1675,6 +1675,28 @@ class PPOTrainer(ABC):
+ 
+     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+         """Update the actor network."""
++        if os.environ.get("MOPD_REQUIRE_BALANCED_BATCH") == "1":
++            if any(tag.get("is_padding", False) for tag in batch.tags):
++                raise ValueError("MoPD batch contains padding from failed rollouts; refusing an unbalanced update")
++            source_data = tq.kv_batch_get(
++                keys=batch.keys, partition_id=batch.partition_id, select_fields=["data_source", "response_mask"]
++            )
++            source_values = source_data["data_source"]
++            sources = source_values.tolist() if hasattr(source_values, "tolist") else list(source_values)
++            masks = source_data["response_mask"]
++            lengths = masks.to_padded_tensor(0).sum(-1) if masks.is_nested else masks.sum(-1)
++            counts = {source: sources.count(source) for source in ("region", "wholeimage")}
++            expected_region = int(os.environ.get("MOPD_REGION_PER_BATCH", str(len(sources) // 2)))
++            expected_counts = {"region": expected_region, "wholeimage": len(sources) - expected_region}
++            if not 0 < expected_region < len(sources) or set(sources) != set(counts) or counts != expected_counts:
++                raise ValueError(f"MoPD expected region/general samples {expected_counts}, got {counts}")
++            for source, count in counts.items():
++                selected = torch.tensor([x == source for x in sources], device=lengths.device)
++                metrics[f"mopd/{source}/samples"] = count
++                metrics[f"mopd/{source}/response_length"] = lengths[selected].float().mean().item()
++                metrics[f"mopd/{source}/clip_ratio"] = (
++                    lengths[selected] >= self.config.data.max_response_length
++                ).float().mean().item()
+         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
+@@ -1710,6 +1732,14 @@ class PPOTrainer(ABC):
+         output = rename_dict(output["metrics"], "actor/")
+         output["perf/mfu/actor"] = output.pop("actor/mfu")
+         actor_metrics = reduce_metrics(output)
++        if os.environ.get("MOPD_REQUIRE_BALANCED_BATCH") == "1":
++            contribution = sum(
++                actor_metrics[f"actor/distillation/{source}/loss_contribution"]
++                for source in ("region", "wholeimage")
++            )
++            total_loss = actor_metrics["actor/distillation/loss"]
++            if not np.isclose(contribution, total_loss, rtol=1e-4, atol=1e-5):
++                raise ValueError(f"MoPD source losses {contribution} do not sum to total {total_loss}")
+         metrics.update(actor_metrics)
+ 
+         return batch
+diff --git a/verl/workers/config/distillation.py b/verl/workers/config/distillation.py
+index b58f8bcc..656b0641 100644
+--- a/verl/workers/config/distillation.py
++++ b/verl/workers/config/distillation.py
+@@ -81,6 +81,10 @@ class DistillationLossConfig(BaseConfig):
+     # overhead (saved-tensor total stays constant either way).
+     chunked_topk_chunk_size: int = 4096
+ 
++    # FKL overlap diagnostics need a student-vocabulary top-k and a membership
++    # comparison. They do not enter the loss; disable for throughput runs.
++    compute_overlap_metrics: bool = True
++
+     use_policy_gradient: bool = True
+     policy_loss_mode: str = "vanilla"
+     clip_ratio: float = 0.2
+@@ -212,6 +216,10 @@ class DistillationTeacherModelConfig(BaseConfig):
+                 # server translates sampling_params["prompt_logprobs"] into
+                 # return_logprob + logprob_start_len=0 + top_logprobs_num at call time.
+                 pass
++            case "hf":
++                # Transformers HF rollout computes prompt top-k logprobs inside
++                # the Ray server actor per request, so there is no backend init cap.
++                pass
+             case _:
+                 raise NotImplementedError(
+                     f"DistillationTeacherModelConfig does not support inference engine {engine_name}"
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index a0bb9fc9..999c2da0 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -80,8 +80,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
+     and do not provide exact APIs as Tinker does. But this can be added in the future.
+     """
+ 
+-    def __init__(self, config: TrainingWorkerConfig):
+-        Worker.__init__(self)
++    def __init__(self, config: TrainingWorkerConfig, extra_env_vars=None):
++        Worker.__init__(self, extra_env_vars=extra_env_vars)
+ 
+         from verl.workers.engine import BaseEngine, EngineRegistry
+ 
+@@ -454,9 +454,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+     ref_worker_cls = TrainingWorker
+ 
+     def __init__(
+-        self, config: DictConfig, role: str, distillation_config: Optional[DistillationConfig] = None, **kwargs
++        self,
++        config: DictConfig,
++        role: str,
++        distillation_config: Optional[DistillationConfig] = None,
++        extra_env_vars=None,
++        **kwargs,
+     ):
+-        Worker.__init__(self)
++        Worker.__init__(self, extra_env_vars=extra_env_vars)
+         self.config = config
+         self.distillation_config = distillation_config
+         self.distillation_enabled = is_distillation_enabled(distillation_config)
+@@ -757,6 +762,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+             metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+             return metrics or {}
+ 
++        # The rollout process shares this GPU and needs scratch space while
++        # waking/reloading weights. Resident actors retain backward's unused
++        # allocator cache; clearing it only after reload can already be too late.
++        # Live model and optimizer tensors stay resident.
++        aggressive_empty_cache(force_sync=True)
+         set_expandable_segments(False)
+         log_gpu_memory_usage("Before resume weights", logger=logger)
+ 
+diff --git a/verl/workers/rollout/base.py b/verl/workers/rollout/base.py
+index 5375a1b5..184d2448 100644
+--- a/verl/workers/rollout/base.py
++++ b/verl/workers/rollout/base.py
+@@ -89,6 +89,7 @@ _ROLLOUT_REGISTRY = {
+     ("vllm", "async"): "verl.workers.rollout.vllm_rollout.ServerAdapter",
+     ("sglang", "async"): "verl.workers.rollout.sglang_rollout.sglang_rollout.ServerAdapter",
+     ("trtllm", "async"): "verl.workers.rollout.trtllm_rollout.trtllm_rollout.ServerAdapter",
++    ("hf", "async"): "verl.workers.rollout.hf_async_rollout.ServerAdapter",
+ }
+ 
+ 
+diff --git a/verl/workers/rollout/replica.py b/verl/workers/rollout/replica.py
+index 22bb8667..4fe8c49f 100644
+--- a/verl/workers/rollout/replica.py
++++ b/verl/workers/rollout/replica.py
+@@ -374,10 +374,17 @@ def _load_trtllm():
+     return TRTLLMReplica
+ 
+ 
++def _load_hf():
++    from verl.workers.rollout.hf_async_rollout import HFReplica
++
++    return HFReplica
++
++
+ # Register built-in types
+ RolloutReplicaRegistry.register("vllm", _load_vllm)
+ RolloutReplicaRegistry.register("sglang", _load_sglang)
+ RolloutReplicaRegistry.register("trtllm", _load_trtllm)
++RolloutReplicaRegistry.register("hf", _load_hf)
+ 
+ 
+ def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False) -> type[RolloutReplica]:
+diff --git a/verl/workers/rollout/utils.py b/verl/workers/rollout/utils.py
+index 06a1daef..999f0b04 100644
+--- a/verl/workers/rollout/utils.py
++++ b/verl/workers/rollout/utils.py
+@@ -34,6 +34,11 @@ def get_max_position_embeddings(hf_config) -> int:
+         text_config = getattr(hf_config, "text_config", None)
+         if text_config is not None:
+             max_len = getattr(text_config, "max_position_embeddings", None)
++    if max_len is None:
++        mllm_config = getattr(hf_config, "mllm_config", None)
++        text_config = getattr(mllm_config, "text_config", None) if mllm_config is not None else None
++        if text_config is not None:
++            max_len = getattr(text_config, "max_position_embeddings", None)
+ 
+     if max_len is None:
+         raise ValueError("max_position_embeddings not found in HFModelConfig!")
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+index 6d8773a6..9d609210 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -108,6 +108,7 @@ class vLLMHttpServer:
+         gpus_per_node: int,
+         nnodes: int,
+         cuda_visible_devices: str,
++        extra_env_vars: Optional[dict] = None,
+         disaggregation_role: str = "null",
+         disaggregation_kv_transfer_config: Optional[dict] = None,
+     ):
+@@ -138,6 +139,9 @@ class vLLMHttpServer:
+         self._pd_prefill_engine_id: Optional[str] = None
+         self._pd_peer_idx: int = 0
+ 
++        if extra_env_vars:
++            for key, value in extra_env_vars.items():
++                os.environ[str(key)] = str(value)
+         os.environ[get_visible_devices_keyword()] = cuda_visible_devices
+         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
+         # Forward the Ray job id into the vLLM worker subprocess so the
+@@ -1213,16 +1217,19 @@ class vLLMReplica(RolloutReplica):
+                 **{var: "1" for var in get_platform().ray_noset_envvars()},
+                 **get_platform().rollout_env_vars(),
+             }
+-
+-            server = self.server_class.options(
+-                scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
++            disable_runtime_env = os.environ.get("VERL_DISABLE_RAY_RUNTIME_ENV", "0") == "1"
++            server_options = {
++                "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                     node_id=node_id,
+                     soft=False,
+                 ),
+-                runtime_env={"env_vars": env_vars},
+-                name=name,
+-                max_concurrency=self.max_concurrency,
+-            ).remote(
++                "name": name,
++                "max_concurrency": self.max_concurrency,
++            }
++            if not disable_runtime_env:
++                server_options["runtime_env"] = {"env_vars": env_vars}
++
++            server = self.server_class.options(**server_options).remote(
+                 config=self.config,
+                 model_config=self.model_config,
+                 rollout_mode=self.rollout_mode,
+@@ -1232,6 +1239,7 @@ class vLLMReplica(RolloutReplica):
+                 gpus_per_node=gpus_per_replica_node,
+                 nnodes=nnodes,
+                 cuda_visible_devices=node_cuda_visible_devices,
++                extra_env_vars=env_vars if disable_runtime_env else None,
+             )
+             self.servers.append(server)
+ 
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_pd_replica.py b/verl/workers/rollout/vllm_rollout/vllm_pd_replica.py
+index 5a384671..25bcf338 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_pd_replica.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_pd_replica.py
+@@ -281,16 +281,20 @@ class vLLMPDReplica(vLLMReplica):
+             "VERL_ZMQ_BASE_TRAINER_RANK": str(zmq_base_trainer_rank),
+             "VERL_RAY_JOB_ID": ray.get_runtime_context().get_job_id(),
+         }
++        disable_runtime_env = os.environ.get("VERL_DISABLE_RAY_RUNTIME_ENV", "0") == "1"
+ 
+-        return self.server_class.options(
+-            scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
++        server_options = {
++            "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                 node_id=node_id,
+                 soft=False,
+             ),
+-            runtime_env={"env_vars": env_vars},
+-            name=actor_name,
+-            max_concurrency=self.max_concurrency,
+-        ).remote(
++            "name": actor_name,
++            "max_concurrency": self.max_concurrency,
++        }
++        if not disable_runtime_env:
++            server_options["runtime_env"] = {"env_vars": env_vars}
++
++        return self.server_class.options(**server_options).remote(
+             config=per_role_config,
+             model_config=self.model_config,
+             rollout_mode=self.rollout_mode,
+@@ -300,6 +304,7 @@ class vLLMPDReplica(vLLMReplica):
+             gpus_per_node=self.gpus_per_replica_node,
+             nnodes=1,
+             cuda_visible_devices=cuda_visible_devices,
++            extra_env_vars=env_vars if disable_runtime_env else None,
+             disaggregation_role=role,
+             disaggregation_kv_transfer_config=kv_transfer_config,
+         )
+diff --git a/tests/workers/test_engine_workers_sync_memory_on_cpu.py b/tests/workers/test_engine_workers_sync_memory_on_cpu.py
+new file mode 100644
+index 00000000..0fb7086a
+--- /dev/null
++++ b/tests/workers/test_engine_workers_sync_memory_on_cpu.py
+@@ -0,0 +1,58 @@
++"""Exercise the real weight-sync method with a memory-constrained rollout stub."""
++
++import asyncio
++import inspect
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock, patch
++
++import pytest
++
++from verl.workers.engine_workers import ActorRolloutRefWorker
++
++
++@pytest.mark.parametrize("free_cache_engine", [False, True])
++def test_resident_actor_releases_cached_memory_before_rollout_allocates(free_cache_engine):
++    released = False
++    events = []
++    weights = object()
++
++    def empty_cache(*, force_sync):
++        nonlocal released
++        assert force_sync
++        released = True
++        events.append("empty_cache")
++
++    async def resume(*, tags):
++        assert released, "Rollout wakeup needs the actor's unused cached memory"
++        events.append(tuple(tags))
++
++    async def update_weights(params, **kwargs):
++        assert released, "Rollout weight reload OOMs if actor cache is only cleared afterwards"
++        assert params is weights
++        assert kwargs == {"peft_config": None, "base_sync_done": True, "global_steps": 35}
++        events.append("load_weights")
++
++    engine = SimpleNamespace(
++        is_param_offload_enabled=False,
++        get_per_tensor_param=Mock(return_value=(weights, None)),
++        to=Mock(),
++    )
++    worker = SimpleNamespace(
++        config=SimpleNamespace(rollout=SimpleNamespace(
++            checkpoint_engine=SimpleNamespace(backend="naive"), free_cache_engine=free_cache_engine,
++        )),
++        actor=SimpleNamespace(engine=engine),
++        rollout=SimpleNamespace(resume=AsyncMock(side_effect=resume),
++                                update_weights=AsyncMock(side_effect=update_weights)),
++        layered_summon=False, peft_merge=False, base_sync_done=True,
++    )
++    method = inspect.unwrap(ActorRolloutRefWorker.update_weights)
++    with (
++        patch("verl.workers.engine_workers.aggressive_empty_cache", side_effect=empty_cache),
++        patch("verl.workers.engine_workers.set_expandable_segments"),
++        patch("verl.workers.engine_workers.log_gpu_memory_usage"),
++    ):
++        asyncio.run(method(worker, global_steps=35))
++    assert events.index("empty_cache") < events.index("load_weights")
++    engine.to.assert_not_called()  # Retain live parameters/optimizer on GPU.
++    worker.rollout.update_weights.assert_awaited_once()
+diff --git a/verl/workers/rollout/hf_async_rollout/__init__.py b/verl/workers/rollout/hf_async_rollout/__init__.py
+new file mode 100644
+index 00000000..5dcdee27
+--- /dev/null
++++ b/verl/workers/rollout/hf_async_rollout/__init__.py
+@@ -0,0 +1,3 @@
++from .hf_async_server import HFReplica, ServerAdapter
++
++__all__ = ["HFReplica", "ServerAdapter"]
+diff --git a/verl/workers/rollout/hf_async_rollout/hf_async_server.py b/verl/workers/rollout/hf_async_rollout/hf_async_server.py
+new file mode 100644
+index 00000000..063eace1
+--- /dev/null
++++ b/verl/workers/rollout/hf_async_rollout/hf_async_server.py
+@@ -0,0 +1,1011 @@
++# Copyright 2025 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Transformers-backed async rollout server for native verl.
++
++This backend keeps the native verl Ray/FSDP/AgentLoop/distillation pipeline and
++replaces only the rollout serving engine. It is intentionally small and supports
++single-GPU HF replicas first; that is enough for GAR smoke runs where vLLM cannot
++load the custom architecture.
++"""
++
++import asyncio
++import inspect
++import json
++import logging
++import os
++import time
++from typing import Any, Generator, Optional
++
++import numpy as np
++import ray
++import torch
++from PIL import Image
++from omegaconf import DictConfig
++from ray.actor import ActorHandle
++from torch.distributed.device_mesh import DeviceMesh
++
++from verl import DataProto
++from verl.plugin.platform import get_platform
++from verl.utils.config import omega_conf_to_dataclass
++from verl.utils.device import get_resource_name, get_visible_devices_keyword
++from verl.utils.tokenizer import get_processor_token_id, normalize_token_ids
++from verl.workers.config import HFModelConfig, RolloutConfig
++from verl.workers.rollout.base import BaseRollout
++from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
++from verl.workers.rollout.utils import ensure_async_iterator, get_max_position_embeddings
++
++logger = logging.getLogger(__file__)
++logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
++
++
++def _select_cuda_device(cuda_visible_devices: str) -> torch.device:
++    """Map the worker's physical GPU id to this process' logical CUDA device.
++
++    Ray/verl intentionally launch rollout servers as colocated actors without
++    consuming another GPU resource. Setting CUDA_VISIBLE_DEVICES inside the actor
++    is too late because torch is already imported, so choose the logical device
++    that corresponds to the colocated worker's physical GPU id.
++    """
++    if not torch.cuda.is_available():
++        return torch.device("cpu")
++
++    visible_key = get_visible_devices_keyword()
++    current_visible = os.environ.get(visible_key, "")
++    requested = [part.strip() for part in str(cuda_visible_devices).split(",") if part.strip()]
++    current = [part.strip() for part in current_visible.split(",") if part.strip()]
++    target = requested[0] if requested else None
++
++    local_index = 0
++    if target and current and target in current:
++        local_index = current.index(target)
++    elif target and not current:
++        # NOSET_CUDA_VISIBLE_DEVICES=1 leaves the mask empty and Ray hands us all
++        # physical GPUs. Without this branch every replica would collapse onto
++        # cuda:0 and OOM. The physical id equals the logical index here because
++        # the process still sees every device, so bind directly to it.
++        physical = int(target)
++        if physical < torch.cuda.device_count():
++            local_index = physical
++        else:
++            os.environ[visible_key] = target
++            local_index = 0
++
++    if local_index >= torch.cuda.device_count():
++        logger.warning(
++            "Requested CUDA device %s maps to local index %s, but this process sees %s devices via %s=%r; "
++            "falling back to cuda:0",
++            target,
++            local_index,
++            torch.cuda.device_count(),
++            visible_key,
++            current_visible,
++        )
++        local_index = 0
++
++    device = torch.device(f"cuda:{local_index}")
++    torch.cuda.set_device(device)
++    logger.info(
++        "HF rollout CUDA placement: requested=%s current_%s=%r local_device=%s",
++        cuda_visible_devices,
++        visible_key,
++        current_visible,
++        device,
++    )
++    return device
++
++
++def _dtype_from_config(dtype: str) -> torch.dtype:
++    dtype = str(dtype or "auto").lower()
++    if dtype in ("bf16", "bfloat16"):
++        return torch.bfloat16
++    if dtype in ("fp16", "float16", "half"):
++        return torch.float16
++    if dtype in ("fp32", "float32"):
++        return torch.float32
++    return torch.bfloat16
++
++
++def _plain_images(image_data: Optional[list[Any]]) -> list[Any] | None:
++    if image_data is None:
++        return None
++    images = []
++    for item in image_data:
++        images.append(item.get("image") if isinstance(item, dict) else item)
++    return images
++
++
++def _decode_rle_mask(mask_rle: Any) -> np.ndarray | None:
++    if not mask_rle:
++        return None
++    if isinstance(mask_rle, str):
++        mask_rle = json.loads(mask_rle)
++    if isinstance(mask_rle, list):
++        if len(mask_rle) != 1:
++            return None
++        mask_rle = mask_rle[0]
++    if not isinstance(mask_rle, dict):
++        return None
++    from pycocotools import mask as mask_utils
++
++    rle = dict(mask_rle)
++    if isinstance(rle.get("counts"), str):
++        rle["counts"] = rle["counts"].encode("utf-8")
++    mask = mask_utils.decode(rle)
++    if mask.ndim == 3:
++        mask = mask[..., 0]
++    return mask.astype(np.uint8)
++
++
++def _paint_region_prompt_matrix(mask_rle: Any, no_prompt: int = 5) -> np.ndarray | None:
++    """Single RLE dict -> <Prompt1> region. List of {"prompt_id", "rle"} -> each
++    region painted with its prompt id, first listed wins on overlap."""
++    if isinstance(mask_rle, str):
++        mask_rle = json.loads(mask_rle) if mask_rle else None
++    if isinstance(mask_rle, list) and mask_rle and isinstance(mask_rle[0], dict) and "prompt_id" in mask_rle[0]:
++        filled = None
++        for item in mask_rle:
++            mask = _decode_rle_mask(item["rle"])
++            if mask is None:
++                return None
++            if filled is None:
++                filled = np.full(mask.shape[:2], -1, dtype=np.int16)
++            elif mask.shape[:2] != filled.shape:
++                return None
++            filled[(filled == -1) & mask.astype(bool)] = int(item["prompt_id"])
++        if filled is None:
++            return None
++        filled[filled == -1] = no_prompt
++        return filled.astype(np.uint8)
++    mask = _decode_rle_mask(mask_rle)
++    if mask is None:
++        return None
++    filled = np.full(mask.shape[:2], no_prompt, dtype=np.uint8)
++    filled[mask.astype(bool)] = 1
++    return filled
++
++
++def _compact_region_mask_to_pixel_values(
++    image: Any,
++    mask_rle: Any,
++    pixel_values: torch.Tensor,
++    image_grid_thw: torch.Tensor | None,
++    processor: Any,
++) -> torch.Tensor | None:
++    if pixel_values is None or not isinstance(image, Image.Image):
++        return None
++    # Paint at the RLE's native (source image) resolution, then resize like the
++    # GAR SFT pipeline: qwen_vl_utils.fetch_image -> RGB + PIL default (bicubic)
++    # resize straight to the vision grid.
++    filled = _paint_region_prompt_matrix(mask_rle)
++    if filled is None:
++        return None
++
++    patch = getattr(getattr(processor, "image_processor", None), "patch_size", 16)
++    if image_grid_thw is not None:
++        grid = image_grid_thw[0].detach().cpu().tolist()
++        target_wh = (int(grid[2]) * patch, int(grid[1]) * patch)
++    else:
++        target_wh = image.size
++    mask_img = Image.fromarray(filled).convert("RGB").resize(target_wh)
++
++    image_processor = getattr(processor, "image_processor", None)
++    if image_processor is not None:
++        try:
++            processed = image_processor(images=[mask_img], do_resize=False, return_tensors="pt")
++            mask_values = dict(processed).get("pixel_values")
++            if mask_values is not None:
++                return mask_values.to(device=pixel_values.device, dtype=pixel_values.dtype)
++        except TypeError:
++            pass
++
++    arr = np.asarray(mask_img, dtype=np.float32)
++    flat = arr.reshape(-1)[: int(pixel_values.numel())].reshape(pixel_values.shape)
++    flat = (flat / 255.0) * 2.0 - 1.0
++    return torch.as_tensor(flat, dtype=pixel_values.dtype, device=pixel_values.device)
++
++
++def _extract_gar_fields(
++    image_data: Optional[list[Any]],
++    pixel_values: torch.Tensor | None = None,
++    image_grid_thw: torch.Tensor | None = None,
++    processor: Any = None,
++) -> tuple[torch.Tensor | None, list[dict[str, Any]] | None]:
++    if not image_data:
++        return None, None
++
++    masks = []
++    bboxes = []
++    has_full_mask = False
++    for item in image_data:
++        if not isinstance(item, dict):
++            continue
++        gmv = item.get("global_mask_values")
++        if gmv is not None:
++            masks.append(torch.as_tensor(gmv))
++        if item.get("gar_mask_mode") == "full":
++            has_full_mask = True
++        elif item.get("gar_mask_mode") == "region_rle":
++            gmv = _compact_region_mask_to_pixel_values(
++                item.get("image"),
++                item.get("gar_mask_rle"),
++                pixel_values,
++                image_grid_thw,
++                processor,
++            )
++            if gmv is not None:
++                masks.append(gmv)
++        bboxes.append(item.get("bboxes") or {})
++
++    if masks:
++        global_mask_values = torch.cat(masks, dim=0)
++    elif has_full_mask and pixel_values is not None:
++        global_mask_values = torch.full_like(pixel_values, -1.0)
++    else:
++        global_mask_values = None
++    return global_mask_values, bboxes or None
++
++
++def _build_mm_token_type_ids(processor: Any, input_ids: torch.Tensor) -> torch.Tensor | None:
++    image_token_id = get_processor_token_id(processor, "image")
++    video_token_id = get_processor_token_id(processor, "video")
++    if image_token_id is None and video_token_id is None:
++        return None
++    mm_token_type_ids = torch.zeros_like(input_ids)
++    if image_token_id is not None:
++        mm_token_type_ids[input_ids == image_token_id] = 1
++    if video_token_id is not None:
++        mm_token_type_ids[input_ids == video_token_id] = 2
++    return mm_token_type_ids
++
++
++def _get_qwen35_gar_rope_index(
++    spatial_merge_size: int,
++    input_ids: torch.LongTensor,
++    mm_token_type_ids: torch.IntTensor,
++    image_grid_thw: torch.LongTensor | None = None,
++    video_grid_thw: torch.LongTensor | None = None,
++    attention_mask: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Match the GAR training plugin's Qwen3.5 3D RoPE position ids."""
++
++    def get_vision_position_ids(start_position: int, grid_thw: torch.Tensor, device: torch.device):
++        llm_grid_t = int(grid_thw[0].item())
++        llm_grid_h = int(grid_thw[1].item()) // spatial_merge_size
++        llm_grid_w = int(grid_thw[2].item()) // spatial_merge_size
++
++        position_temporal = torch.arange(llm_grid_t, device=device) + start_position
++        position_height = torch.arange(llm_grid_h, device=device) + start_position
++        position_width = torch.arange(llm_grid_w, device=device) + start_position
++
++        position_temporal = position_temporal.repeat_interleave(llm_grid_h * llm_grid_w)
++        position_height = position_height.repeat_interleave(llm_grid_w).repeat(llm_grid_t)
++        position_width = position_width.repeat(llm_grid_h * llm_grid_t)
++        return torch.stack([position_temporal, position_height, position_width], dim=0)
++
++    if video_grid_thw is not None:
++        video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
++        video_grid_thw[:, 0] = 1
++
++    position_ids = torch.zeros(
++        3,
++        input_ids.shape[0],
++        input_ids.shape[1],
++        dtype=input_ids.dtype,
++        device=input_ids.device,
++    )
++    grid_iters = {
++        1: iter(image_grid_thw) if image_grid_thw is not None else None,
++        2: iter(video_grid_thw) if video_grid_thw is not None else None,
++    }
++
++    for batch_idx, current_input_ids in enumerate(input_ids):
++        input_token_type = mm_token_type_ids[batch_idx]
++        if attention_mask is not None:
++            valid_mask = attention_mask[batch_idx].bool()
++            current_input_ids = current_input_ids[valid_mask]
++            input_token_type = input_token_type[valid_mask]
++        else:
++            valid_mask = None
++
++        groups = []
++        start = 0
++        token_types = input_token_type.tolist()
++        while start < len(token_types):
++            end = start + 1
++            while end < len(token_types) and token_types[end] == token_types[start]:
++                end += 1
++            groups.append((token_types[start], start, end))
++            start = end
++
++        current_pos = 0
++        pieces = []
++        for modality_type, start_idx, end_idx in groups:
++            if modality_type == 0:
++                text_len = end_idx - start_idx
++                pieces.append(torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos)
++                current_pos += text_len
++            else:
++                grid_iter = grid_iters.get(modality_type)
++                if grid_iter is None:
++                    raise ValueError(f"Missing grid_thw for modality type {modality_type}.")
++                grid_thw = next(grid_iter)
++                pieces.append(get_vision_position_ids(current_pos, grid_thw, input_ids.device))
++                current_pos += max(int(grid_thw[1].item()), int(grid_thw[2].item())) // spatial_merge_size
++
++        current_positions = torch.cat(pieces, dim=1).reshape(3, -1)
++        if current_positions.shape[-1] != current_input_ids.shape[-1]:
++            raise ValueError(
++                f"GAR position_ids length mismatch: {current_positions.shape[-1]} != {current_input_ids.shape[-1]}"
++            )
++        if valid_mask is not None:
++            position_ids[:, batch_idx, valid_mask] = current_positions.to(position_ids.device)
++        else:
++            position_ids[:, batch_idx] = current_positions.to(position_ids.device)
++
++    return position_ids
++
++
++def _move_tensor_outputs(processed: Any, device: torch.device) -> dict[str, torch.Tensor]:
++    outputs = {}
++    for key, value in dict(processed).items():
++        if key in ("input_ids", "attention_mask"):
++            continue
++        if torch.is_tensor(value):
++            outputs[key] = value.to(device)
++    return outputs
++
++
++class HFAsyncServer:
++    """Ray actor implementing verl's token-in/token-out server contract."""
++
++    def __init__(
++        self,
++        config: RolloutConfig,
++        model_config: HFModelConfig,
++        rollout_mode: RolloutMode,
++        workers: list[ActorHandle],
++        replica_rank: int,
++        node_rank: int,
++        gpus_per_node: int,
++        nnodes: int,
++        cuda_visible_devices: str,
++        extra_env_vars: Optional[dict[str, str]] = None,
++    ):
++        if extra_env_vars:
++            for key, value in extra_env_vars.items():
++                os.environ[str(key)] = str(value)
++        os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
++
++        self.config: RolloutConfig = omega_conf_to_dataclass(config)
++        self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config)
++        self.rollout_mode = rollout_mode
++        self.workers = workers
++        self.replica_rank = replica_rank
++        self.node_rank = node_rank
++        self.gpus_per_node = gpus_per_node
++        self.nnodes = nnodes
++        self.global_steps = None
++
++        max_position_embeddings = get_max_position_embeddings(self.model_config.hf_config)
++        if self.config.max_model_len is None:
++            self.config.max_model_len = max_position_embeddings
++        elif self.config.max_model_len > max_position_embeddings:
++            raise ValueError(
++                f"max_model_len ({self.config.max_model_len}) should be <= "
++                f"max_position_embeddings ({max_position_embeddings})"
++            )
++
++        self.device = _select_cuda_device(cuda_visible_devices)
++        self.dtype = _dtype_from_config(self.config.dtype)
++        self.tokenizer = self.model_config.tokenizer
++        self.processor = self.model_config.processor or self.tokenizer
++        self.is_gar_model = getattr(self.model_config.hf_config, "model_type", None) == "GAR_Qwen35"
++        self.model = self._load_model()
++        self.model.eval()
++
++    def _load_model(self):
++        from transformers import AutoModelForCausalLM
++
++        try:
++            from verl.utils.transformers_compat import get_auto_model_for_vision2seq
++
++            auto_cls = get_auto_model_for_vision2seq()
++        except Exception:
++            auto_cls = AutoModelForCausalLM
++
++        if self.is_gar_model:
++            auto_cls = AutoModelForCausalLM
++
++        # GAR (and some custom archs) do not implement Flash Attention 2 or
++        # sdpa; force eager so from_pretrained does not raise. Everything else
++        # honours the attn implementation recorded in the checkpoint config.
++        attn_impl = getattr(self.model_config.hf_config, "_attn_implementation", "sdpa")
++        if self.is_gar_model:
++            attn_impl = "eager"
++
++        try:
++            model = auto_cls.from_pretrained(
++                self.model_config.local_path,
++                torch_dtype=self.dtype,
++                trust_remote_code=self.model_config.trust_remote_code,
++                attn_implementation=attn_impl,
++            )
++        except TypeError:
++            model = auto_cls.from_pretrained(
++                self.model_config.local_path,
++                torch_dtype=self.dtype,
++                trust_remote_code=self.model_config.trust_remote_code,
++            )
++        return model.to(self.device)
++
++    def _process_visual_inputs(
++        self,
++        plain_images: Optional[list[Any]],
++        video_data: Optional[list[Any]],
++        audio_data: Optional[list[Any]],
++        mm_processor_kwargs: Optional[dict[str, Any]],
++    ) -> dict[str, torch.Tensor]:
++        if self.processor is None or (plain_images is None and video_data is None and audio_data is None):
++            return {}
++
++        processor_kwargs = dict(mm_processor_kwargs or {})
++        processor_kwargs.setdefault("return_tensors", "pt")
++        visual_inputs: dict[str, torch.Tensor] = {}
++
++        if plain_images is not None and hasattr(self.processor, "image_processor"):
++            image_processor = self.processor.image_processor
++            try:
++                processed = image_processor(images=plain_images, **processor_kwargs)
++            except TypeError:
++                processed = image_processor(plain_images, return_tensors="pt")
++            visual_inputs.update(_move_tensor_outputs(processed, self.device))
++
++        if video_data is not None and hasattr(self.processor, "video_processor"):
++            video_processor = self.processor.video_processor
++            try:
++                processed = video_processor(videos=video_data, **processor_kwargs)
++            except TypeError:
++                processed = video_processor(video_data, return_tensors="pt")
++            visual_inputs.update(_move_tensor_outputs(processed, self.device))
++
++        if audio_data is not None and hasattr(self.processor, "audio_processor"):
++            audio_processor = self.processor.audio_processor
++            try:
++                processed = audio_processor(audio=audio_data, **processor_kwargs)
++            except TypeError:
++                processed = audio_processor(audio_data, return_tensors="pt")
++            visual_inputs.update(_move_tensor_outputs(processed, self.device))
++
++        if not visual_inputs:
++            try:
++                processed = self.processor(
++                    images=plain_images,
++                    videos=video_data,
++                    audio=audio_data,
++                    **processor_kwargs,
++                )
++            except TypeError:
++                processed = self.processor(images=plain_images, videos=video_data, **processor_kwargs)
++            visual_inputs.update(_move_tensor_outputs(processed, self.device))
++
++        return visual_inputs
++
++    def _prepare_inputs(
++        self,
++        prompt_ids: list[int],
++        image_data: Optional[list[Any]],
++        video_data: Optional[list[Any]],
++        audio_data: Optional[list[Any]],
++        mm_processor_kwargs: Optional[dict[str, Any]],
++        add_labels: bool = False,
++    ) -> dict[str, Any]:
++        prompt_ids = normalize_token_ids(prompt_ids)
++        input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
++        attention_mask = torch.ones_like(input_ids)
++
++        inputs: dict[str, Any] = {
++            "input_ids": input_ids,
++            "attention_mask": attention_mask,
++        }
++
++        plain_images = _plain_images(image_data)
++        inputs.update(self._process_visual_inputs(plain_images, video_data, audio_data, mm_processor_kwargs))
++
++        mm_token_type_ids = inputs.get("mm_token_type_ids")
++        if mm_token_type_ids is None:
++            mm_token_type_ids = _build_mm_token_type_ids(self.processor, input_ids)
++            if mm_token_type_ids is not None:
++                inputs["mm_token_type_ids"] = mm_token_type_ids
++        elif torch.is_tensor(mm_token_type_ids):
++            inputs["mm_token_type_ids"] = mm_token_type_ids.to(self.device)
++
++        if self.is_gar_model:
++            if mm_token_type_ids is None:
++                mm_token_type_ids = torch.zeros_like(input_ids)
++                inputs["mm_token_type_ids"] = mm_token_type_ids
++            visual = getattr(getattr(self.model, "mllm", None), "model", None)
++            visual = getattr(visual, "visual", None)
++            merge_size = getattr(visual, "spatial_merge_size", None)
++            if merge_size is None:
++                merge_size = getattr(getattr(self.processor, "image_processor", None), "merge_size", 2)
++            inputs["position_ids"] = _get_qwen35_gar_rope_index(
++                int(merge_size),
++                input_ids=input_ids,
++                mm_token_type_ids=mm_token_type_ids,
++                image_grid_thw=inputs.get("image_grid_thw"),
++                video_grid_thw=inputs.get("video_grid_thw"),
++                attention_mask=attention_mask,
++            ).to(self.device)
++        elif self.processor is not None and hasattr(self.processor, "get_rope_index"):
++            rope_kwargs = {
++                "image_grid_thw": inputs.get("image_grid_thw"),
++                "video_grid_thw": inputs.get("video_grid_thw"),
++                "attention_mask": attention_mask,
++            }
++            if mm_token_type_ids is not None:
++                rope_kwargs["mm_token_type_ids"] = mm_token_type_ids
++            try:
++                position_ids, _ = self.processor.get_rope_index(input_ids=input_ids, **rope_kwargs)
++                if position_ids.dim() == 3 and position_ids.shape[1] == 3:
++                    text_position_ids = torch.arange(input_ids.shape[1], device=self.device).view(1, 1, -1)
++                    position_ids = torch.cat([text_position_ids, position_ids], dim=1)
++                elif position_ids.dim() == 3 and position_ids.shape[0] == 3:
++                    text_position_ids = torch.arange(input_ids.shape[1], device=self.device).view(1, 1, -1)
++                    position_ids = torch.cat([text_position_ids, position_ids], dim=0)
++                inputs["position_ids"] = position_ids.to(self.device)
++            except Exception as exc:
++                logger.warning("HF rollout failed to compute multimodal position_ids, fallback to 1D: %s", exc)
++                inputs["position_ids"] = torch.arange(input_ids.shape[1], device=self.device).view(1, -1)
++        else:
++            inputs["position_ids"] = torch.arange(input_ids.shape[1], device=self.device).view(1, -1)
++
++        if self.is_gar_model:
++            global_mask_values, bboxes = _extract_gar_fields(
++                image_data, inputs.get("pixel_values"), inputs.get("image_grid_thw"), self.processor
++            )
++            if global_mask_values is not None:
++                inputs["global_mask_values"] = global_mask_values.to(self.device, dtype=self.dtype)
++            if bboxes is not None:
++                inputs["bboxes"] = bboxes
++            if plain_images is not None:
++                inputs["sample_image_counts"] = [len(plain_images)]
++
++        if add_labels:
++            inputs["labels"] = input_ids.clone()
++
++        return inputs
++
++    def _forward_logits(self, inputs: dict[str, Any]) -> torch.Tensor:
++        if self.is_gar_model and hasattr(self.model, "mllm"):
++            input_ids = inputs["input_ids"]
++            attention_mask = inputs.get("attention_mask")
++            position_ids = inputs.get("position_ids")
++            pixel_values = inputs.get("pixel_values")
++            image_grid_thw = inputs.get("image_grid_thw")
++            mm_token_type_ids = inputs.get("mm_token_type_ids")
++            global_mask_values = inputs.get("global_mask_values")
++            bboxes = inputs.get("bboxes")
++
++            if pixel_values is None or image_grid_thw is None:
++                return self.model.mllm(
++                    input_ids=input_ids,
++                    attention_mask=attention_mask,
++                    position_ids=position_ids,
++                    mm_token_type_ids=mm_token_type_ids,
++                    use_cache=False,
++                ).logits
++
++            mask_embeds = self.model._compute_mask_embeds(global_mask_values) if global_mask_values is not None else None
++            inputs_embeds = self.model.mllm.model.get_input_embeddings()(input_ids)
++            if mask_embeds is not None:
++                vision_output = self.model._get_image_features_with_mask(pixel_values, image_grid_thw, mask_embeds)
++            else:
++                vision_output = self.model.mllm.model.get_image_features(pixel_values, image_grid_thw, return_dict=True)
++            image_embeds_list = vision_output.pooler_output
++            image_embeds = torch.cat(image_embeds_list, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
++            image_mask, _ = self.model.mllm.model.get_placeholder_mask(
++                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
++            )
++            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
++
++            if bboxes:
++                sample_inputs_embeds = inputs_embeds[0]
++                sample_input_ids = input_ids[0]
++                source_image_features = image_embeds_list[0]
++                source_grid = image_grid_thw[0]
++                for roi_token_id in self.model.crop_token_ids:
++                    if roi_token_id not in sample_input_ids:
++                        continue
++                    bbox = bboxes[0].get(str(roi_token_id))
++                    if bbox is None:
++                        continue
++                    roi_embeds = self.model._feature_replay_roi(bbox, source_image_features, source_grid)
++                    roi_mask, _ = self.model._get_placeholder_mask(
++                        sample_input_ids, sample_inputs_embeds, roi_embeds, roi_token_id
++                    )
++                    sample_inputs_embeds = sample_inputs_embeds.masked_scatter(
++                        roi_mask, roi_embeds.to(sample_inputs_embeds.dtype)
++                    )
++                inputs_embeds = sample_inputs_embeds.unsqueeze(0)
++
++            return self.model.mllm(
++                input_ids=None,
++                inputs_embeds=inputs_embeds,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
++                mm_token_type_ids=mm_token_type_ids,
++                use_cache=False,
++            ).logits
++
++        forward_kwargs = {
++            key: value
++            for key, value in inputs.items()
++            if key not in ("global_mask_values", "bboxes", "sample_image_counts", "labels")
++        }
++        return self.model(**forward_kwargs, use_cache=False).logits
++
++    def _prompt_topk_logprobs(self, inputs: dict[str, Any], prompt_ids: list[int], topk: int) -> dict[str, list]:
++        logits = self._forward_logits(inputs)
++        width = max(int(topk), 1)
++        seq_len = len(prompt_ids)
++        if seq_len <= 1:
++            return {
++                "prompt_ids": [[0] * width for _ in range(seq_len)],
++                "prompt_logprobs": [[0.0] * width for _ in range(seq_len)],
++            }
++
++        pred_logits = logits[:, :-1, :].float()
++        if topk <= 0:
++            labels = inputs["input_ids"][:, 1:]
++            log_probs = torch.log_softmax(pred_logits, dim=-1).gather(-1, labels.unsqueeze(-1))
++            ids = labels.unsqueeze(-1)
++        else:
++            k = min(int(topk), pred_logits.shape[-1])
++            log_probs, ids = torch.log_softmax(pred_logits, dim=-1).topk(k, dim=-1)
++            if k < width:
++                pad_shape = (*ids.shape[:-1], width - k)
++                ids = torch.cat([ids, torch.zeros(pad_shape, dtype=ids.dtype, device=ids.device)], dim=-1)
++                log_probs = torch.cat(
++                    [log_probs, torch.zeros(pad_shape, dtype=log_probs.dtype, device=log_probs.device)], dim=-1
++                )
++
++        ids_list = ids[0].detach().cpu().to(torch.int64).tolist()
++        logprob_list = log_probs[0].detach().cpu().float().tolist()
++        ids_list.append([0] * width)
++        logprob_list.append([0.0] * width)
++        return {"prompt_ids": ids_list, "prompt_logprobs": logprob_list}
++
++    async def generate(
++        self,
++        prompt_ids: list[int],
++        sampling_params: dict[str, Any],
++        request_id: str,
++        image_data: Optional[list[Any]] = None,
++        video_data: Optional[list[Any]] = None,
++        audio_data: Optional[list[Any]] = None,
++        mm_processor_kwargs: Optional[dict[str, Any]] = None,
++        **kwargs,
++    ) -> TokenOutput:
++        with torch.no_grad():
++            prompt_ids = normalize_token_ids(prompt_ids)
++            sampling_params = dict(sampling_params)
++            prompt_logprobs = sampling_params.pop("prompt_logprobs", None)
++            return_logprobs = bool(sampling_params.pop("logprobs", False))
++
++            max_possible = int(self.config.max_model_len) - len(prompt_ids)
++            if max_possible < 1:
++                raise ValueError(
++                    f"Prompt length ({len(prompt_ids)}) leaves no room within max_model_len={self.config.max_model_len}."
++                )
++            max_new_tokens = sampling_params.pop("max_new_tokens", sampling_params.pop("max_tokens", None))
++            if max_new_tokens is None:
++                max_new_tokens = min(self.config.response_length, max_possible)
++            max_new_tokens = max(1, min(int(max_new_tokens), max_possible))
++
++            inputs = self._prepare_inputs(
++                prompt_ids=prompt_ids,
++                image_data=image_data,
++                video_data=video_data,
++                audio_data=audio_data,
++                mm_processor_kwargs=mm_processor_kwargs,
++            )
++            extra_fields = {"global_steps": self.global_steps}
++
++            if prompt_logprobs is not None:
++                extra_fields.update(self._prompt_topk_logprobs(inputs, prompt_ids, int(prompt_logprobs)))
++                return TokenOutput(
++                    token_ids=[],
++                    log_probs=[] if return_logprobs else None,
++                    stop_reason="completed",
++                    extra_fields=extra_fields,
++                )
++
++            generation_kwargs = {
++                "max_new_tokens": max_new_tokens,
++                "do_sample": bool(sampling_params.pop("do_sample", self.config.do_sample)),
++                "temperature": float(sampling_params.pop("temperature", self.config.temperature)),
++                "top_p": float(sampling_params.pop("top_p", self.config.top_p)),
++                "repetition_penalty": float(sampling_params.pop("repetition_penalty", self.config.repetition_penalty)),
++                "eos_token_id": self.tokenizer.eos_token_id,
++                "pad_token_id": self.tokenizer.pad_token_id
++                if self.tokenizer.pad_token_id is not None
++                else self.tokenizer.eos_token_id,
++                "return_dict_in_generate": True,
++                "output_scores": return_logprobs,
++            }
++            if generation_kwargs["temperature"] <= 0:
++                generation_kwargs["do_sample"] = False
++                generation_kwargs.pop("temperature", None)
++            if self.config.ignore_eos:
++                generation_kwargs["eos_token_id"] = None
++
++            if self.is_gar_model:
++                # GAR.generate() builds inputs_embeds itself and forwards unknown
++                # kwargs into mllm.generate(); mm_token_type_ids is not consumed by
++                # the inner LM generate() and trips _validate_model_kwargs, so drop it.
++                gen_inputs = {
++                    key: value
++                    for key, value in inputs.items()
++                    if key not in ("sample_image_counts", "mm_token_type_ids")
++                }
++                outputs = self.model.generate(**gen_inputs, **generation_kwargs)
++            else:
++                gen_inputs = {
++                    key: value
++                    for key, value in inputs.items()
++                    if key not in ("global_mask_values", "bboxes", "sample_image_counts")
++                }
++                outputs = self.model.generate(**gen_inputs, **generation_kwargs)
++
++            seq = outputs.sequences[0].detach()
++            prompt_tensor = inputs["input_ids"][0]
++            if seq.numel() >= prompt_tensor.numel() and torch.equal(seq[: prompt_tensor.numel()], prompt_tensor):
++                gen_ids = seq[prompt_tensor.numel() :]
++            else:
++                gen_ids = seq
++            token_ids = [int(x) for x in gen_ids.cpu().tolist()]
++
++            log_probs = None
++            if return_logprobs:
++                log_probs = []
++                for token_id, score in zip(token_ids, outputs.scores, strict=False):
++                    lp = torch.log_softmax(score[0].float(), dim=-1)
++                    log_probs.append(float(lp[int(token_id)].item()))
++
++            stop_reason = "completed" if len(token_ids) < max_new_tokens else "length"
++            return TokenOutput(token_ids=token_ids, log_probs=log_probs, stop_reason=stop_reason, extra_fields=extra_fields)
++
++    async def collective_rpc(
++        self,
++        method: str,
++        timeout: float | None = None,
++        args: tuple = (),
++        kwargs: Optional[dict[str, Any]] = None,
++    ):
++        fn = getattr(self, method)
++        result = fn(*(args or ()), **(kwargs or {}))
++        if not inspect.isawaitable(result):
++            return result
++        if timeout is None:
++            return await result
++        return await asyncio.wait_for(result, timeout=timeout)
++
++    @torch.no_grad()
++    def update_weights_from_tensors(self, weights: dict[str, torch.Tensor], global_steps: int | None = None):
++        target = self.model
++        state = target.state_dict()
++        loaded = 0
++        skipped = 0
++        for name, tensor in weights.items():
++            if name not in state:
++                alt = f"mllm.{name}"
++                if alt in state:
++                    name = alt
++                else:
++                    skipped += 1
++                    continue
++            if state[name].shape != tensor.shape:
++                skipped += 1
++                continue
++            state[name].copy_(tensor.to(device=state[name].device, dtype=state[name].dtype))
++            loaded += 1
++        if global_steps is not None:
++            self.global_steps = global_steps
++        logger.info("HF rollout loaded %d tensors, skipped %d tensors at step %s", loaded, skipped, global_steps)
++        return {"loaded": loaded, "skipped": skipped}
++
++    async def set_global_steps(self, global_steps: int):
++        self.global_steps = global_steps
++
++    async def wake_up(self, tags: list[str] | None = None):
++        return None
++
++    async def sleep(self):
++        torch.cuda.empty_cache()
++        return None
++
++    async def clear_kv_cache(self):
++        return None
++
++    async def release_kv_cache(self):
++        return None
++
++    async def resume_kv_cache(self):
++        return None
++
++    async def abort_all_requests(self):
++        return {"aborted": 0}
++
++    async def resume_generation(self):
++        return None
++
++    async def start_profile(self, **kwargs):
++        return None
++
++    async def stop_profile(self):
++        return None
++
++
++class HFReplica(RolloutReplica):
++    """Single-GPU Transformers rollout replica."""
++
++    def __init__(
++        self,
++        replica_rank: int,
++        config: RolloutConfig,
++        model_config: HFModelConfig,
++        gpus_per_node: int = 8,
++        is_reward_model: bool = False,
++        is_teacher_model: bool = False,
++        name_suffix: str = "",
++    ):
++        super().__init__(
++            replica_rank, config, model_config, gpus_per_node, is_reward_model, is_teacher_model, name_suffix
++        )
++        if self.config.tensor_model_parallel_size != 1 or self.config.pipeline_model_parallel_size != 1:
++            raise NotImplementedError("HF rollout backend currently supports TP=1 and PP=1 only.")
++        self.server_class = ray.remote(HFAsyncServer)
++
++    async def launch_servers(self):
++        assert len(self.workers) == self.world_size, (
++            f"worker number {len(self.workers)} not equal to world size {self.world_size}"
++        )
++        worker_infos = await asyncio.gather(
++            *[
++                worker.__ray_call__.remote(
++                    lambda self: (
++                        ray.get_runtime_context().get_node_id(),
++                        ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0],
++                    )
++                )
++                for worker in self.workers
++            ]
++        )
++        worker_cuda_visible_devices = [str(info[1]) for info in worker_infos]
++        worker_node_ids = [info[0] for info in worker_infos]
++
++        for node_rank in range(self.nnodes):
++            workers = self.workers[
++                node_rank * self.gpus_per_replica_node : (node_rank + 1) * self.gpus_per_replica_node
++            ]
++            node_cuda_visible_devices = ",".join(
++                worker_cuda_visible_devices[node_rank * self.gpus_per_replica_node : (node_rank + 1) * self.gpus_per_replica_node]
++            )
++            node_id = worker_node_ids[node_rank * self.gpus_per_replica_node]
++            if self.is_reward_model:
++                name = f"hf_server_reward_{self.replica_rank}_{node_rank}{self.name_suffix}"
++            elif self.is_teacher_model:
++                name = f"hf_server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
++            else:
++                name = f"hf_server_{self.replica_rank}_{node_rank}{self.name_suffix}"
++            env_vars = {
++                **{var: "1" for var in get_platform().ray_noset_envvars()},
++                **get_platform().rollout_env_vars(),
++            }
++            disable_runtime_env = os.environ.get("VERL_DISABLE_RAY_RUNTIME_ENV", "0") == "1"
++            server_options = {
++                "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
++                    node_id=node_id,
++                    soft=False,
++                ),
++                "name": name,
++                "max_concurrency": self.max_concurrency,
++            }
++            if not disable_runtime_env:
++                server_options["runtime_env"] = {"env_vars": env_vars}
++            server = self.server_class.options(**server_options).remote(
++                config=self.config,
++                model_config=self.model_config,
++                rollout_mode=self.rollout_mode,
++                workers=workers,
++                replica_rank=self.replica_rank,
++                node_rank=node_rank,
++                gpus_per_node=self.gpus_per_replica_node,
++                nnodes=self.nnodes,
++                cuda_visible_devices=node_cuda_visible_devices,
++                extra_env_vars=env_vars if disable_runtime_env else None,
++            )
++            self.servers.append(server)
++
++        self._server_handle = self.servers[0]
++        self._server_address = f"hf://server_{self.replica_rank}_0{self.name_suffix}"
++
++
++class ServerAdapter(BaseRollout):
++    """FSDP actor-side adapter that syncs weights into the HF Ray server."""
++
++    def __init__(
++        self,
++        config: RolloutConfig,
++        model_config: HFModelConfig,
++        device_mesh: DeviceMesh,
++        replica_rank: int = -1,
++    ):
++        super().__init__(config, model_config, device_mesh)
++        rank = int(os.environ["RANK"])
++        local_world_size = int(os.environ.get("RAY_LOCAL_WORLD_SIZE", "1"))
++        rollout_world_size = (
++            self.config.tensor_model_parallel_size
++            * self.config.data_parallel_size
++            * self.config.pipeline_model_parallel_size
++        )
++        if replica_rank == -1:
++            self.replica_rank = rank // rollout_world_size
++        else:
++            self.replica_rank = replica_rank
++        self.rollout_rank = rank % rollout_world_size
++        self.node_rank = self.rollout_rank // local_world_size
++        self._has_server = self.rollout_rank == 0
++        self.server_handle: ray.actor.ActorHandle | None = None
++        self.is_leader_rank = self._has_server
++
++    def _ensure_server_handle(self) -> bool:
++        if not self._has_server:
++            return False
++        if self.server_handle is None:
++            actor_name = f"hf_server_{self.replica_rank}_{self.node_rank}"
++            self.server_handle = ray.get_actor(actor_name)
++        return True
++
++    async def resume(self, tags: list[str]):
++        if self.config.free_cache_engine and self._ensure_server_handle():
++            await self.server_handle.wake_up.remote(tags=tags)
++
++    @torch.no_grad()
++    async def update_weights(
++        self,
++        weights: Generator[tuple[str, torch.Tensor], None, None],
++        global_steps: int = None,
++        wire_format: str = "named_tensors",
++        **kwargs,
++    ):
++        assert wire_format == "named_tensors", f"HF rollout only supports named_tensors, got {wire_format!r}"
++        if not self._ensure_server_handle():
++            async for _ in ensure_async_iterator(weights):
++                pass
++            return None
++        start = time.time()
++        tensors: dict[str, torch.Tensor] = {}
++        async for name, tensor in ensure_async_iterator(weights):
++            tensors[name] = tensor.detach().cpu()
++        result = ray.get(self.server_handle.update_weights_from_tensors.remote(tensors, global_steps=global_steps))
++        logger.info("HF rollout update_weights done in %.2fs: %s", time.time() - start, result)
++        return result
++
++    async def release(self):
++        if self.config.free_cache_engine and self._ensure_server_handle():
++            await self.server_handle.sleep.remote()
++
++    def generate_sequences(self, prompts: DataProto) -> DataProto:
++        raise NotImplementedError("HF ServerAdapter supports only async AgentLoop generation.")

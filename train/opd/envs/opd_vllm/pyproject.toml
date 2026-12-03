@@ -1,0 +1,25 @@
+[project]
+name = "gar-opd-vllm"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "vllm==0.22.0+cu129", "torch==2.11.0+cu129", "torchvision==0.26.0+cu129",
+  "torchaudio==2.11.0+cu129", "transformers==5.11.0",
+  "accelerate", "codetiming", "datasets==5.0.1", "dill", "hydra-core", "pandas",
+  "peft==0.20.0", "pyarrow>=19", "pylatexenc", "ray[default]==2.58.0", "torchdata",
+  "tensordict>=0.8,<=0.10,!=0.9.0", "wandb", "tensorboard", "qwen-vl-utils", "pycocotools",
+  "TransferQueue==0.1.8", "mathruler", "math-verify", "latex2sympy2-extended",
+  "iopath", "ftfy", "liger-kernel", "pytest", "vllm-gar-qwen35", "pybind11",
+]
+
+[tool.uv.sources]
+vllm = { url = "https://github.com/vllm-project/vllm/releases/download/v0.22.0/vllm-0.22.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl" }
+torch = { index = "pytorch-cu129" }
+torchvision = { index = "pytorch-cu129" }
+torchaudio = { index = "pytorch-cu129" }
+vllm-gar-qwen35 = { path = "../../../../inference/vllm", editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true

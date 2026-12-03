@@ -1,0 +1,14 @@
+{
+  "gar-v2-4b": {
+    "base_url": "http://127.0.0.1:8012/v1",
+    "served_model_name": "gar-v2-4b",
+    "gpu": "0",
+    "checkpoint": "laolida-w/GAR-v2-4B"
+  },
+  "gar-lite-4b": {
+    "base_url": "http://127.0.0.1:8014/v1",
+    "served_model_name": "gar-lite-4b",
+    "gpu": "1",
+    "checkpoint": "laolida-w/GAR-Lite-4B"
+  }
+}

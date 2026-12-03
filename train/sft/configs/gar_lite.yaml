@@ -1,0 +1,60 @@
+# Stage 1: Lightweight Teacher Cold-Start SFT (60K Regional + 30K General Prompts, Crop50 Protocol)
+ENV:
+  # bbox | crop (full image + crop, no bbox text) | bbox_crop | mixed
+  QWEN35_LITE_INPUT_MODE: mixed
+  # prepared: teacher JSONL; raw: comma-separated GAR JSON / caption shards
+  QWEN35_LITE_DATA_FORMAT: prepared
+  QWEN35_LITE_BBOX_PAD: 0
+  QWEN35_LITE_KEEP_PROMPT: 0
+  IMAGE_MAX_TOKEN_NUM: 4352
+  IMAGE_MIN_TOKEN_NUM: 4
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  USE_TF: 0
+  # Probabilities apply only in mixed mode; whole-image rows stay unchanged.
+  QWEN35_LITE_CAPTION_CROP_PROBABILITY: 0.5
+  QWEN35_LITE_REGION_CROP_PROBABILITY: 0.0
+  OMP_NUM_THREADS: 4
+  TOKENIZERS_PARALLELISM: 'false'
+  QWEN35_LITE_DATA: data/GAR-Lite-OPD-90K/coldstart_sft
+model: Qwen/Qwen3.5-4B
+model_type: qwen3_5
+template: qwen3_5
+external_plugins:
+- train/sft/gar_lite/plugin.py
+dataset: gar-lite-sft
+split_dataset_ratio: 0
+streaming: false
+tuner_type: full
+freeze_llm: false
+freeze_vit: false
+freeze_aligner: false
+torch_dtype: bfloat16
+attn_impl: sdpa
+add_non_thinking_prefix: true
+num_train_epochs: 1
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 8
+learning_rate: 1e-5
+weight_decay: 0
+max_grad_norm: 1
+warmup_ratio: 0.03
+lr_scheduler_type: cosine
+save_steps: 200
+save_total_limit: 3
+logging_steps: 1
+report_to: none
+dataloader_num_workers: 8
+dataset_num_proc: 8
+max_length: 16384
+output_dir: checkpoints/gar_lite_coldstart_4b
+deepspeed: zero2
+lazy_tokenize: true
+dataset_shuffle: true
+data_seed: 42
+seed: 42
+enable_thinking: false
+loss_scale: ignore_empty_think
+norm_bbox: none
+gradient_checkpointing: true
+vit_gradient_checkpointing: true
+add_version: false

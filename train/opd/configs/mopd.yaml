@@ -1,0 +1,38 @@
+# Native Qwen base or coldstart student; GAR region + Qwen general HF teachers.
+# All model/data paths are explicit. Crop augmentation is fixed at 50%.
+experiment: gar_mopd
+models:
+  student: ${oc.env:STUDENT_MODEL}
+  region_teacher: ${oc.env:REGION_TEACHER}
+  general_teacher: ${oc.env:GENERAL_TEACHER}
+data:
+  train: ${oc.env:TRAIN_FILE}
+  validation: ${oc.env:VAL_FILE}
+  batch_counts: [8, 8, 8] # caption, other region, general
+  max_prompt_length: 32768
+  max_response_length: 1024
+training:
+  steps: 3750
+  save_freq: 416
+  lr: 3.0e-7
+  topk: 1024
+  chunk_size: 256
+  max_token_len_per_gpu: 27383 # measured 4B crop50 packing bound; preflight checks inputs
+  param_offload: true
+  optimizer_offload: true
+resources:
+  student_gpus: 6
+  region_teacher_gpus: 1 # HF backend currently supports single-GPU replicas only
+  general_teacher_gpus: 1
+rollout:
+  gpu_memory_utilization: 0.20
+  max_num_seqs: 8
+  max_num_batched_tokens: 16384
+  limit_images: 6
+  enforce_eager: false
+  free_cache_engine: true
+runtime:
+  # Local-machine option. Set false on clusters that need Ray runtime_env propagation.
+  no_ray_runtime_env: true
+  strip_student_empty_think: false
+  seed: 42

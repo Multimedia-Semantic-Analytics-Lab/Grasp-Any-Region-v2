@@ -1,0 +1,60 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.venv
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Checkpoints, outputs, logs, and local datasets
+checkpoints/
+outputs/
+work_dirs/
+hf_outputs/
+data/
+!train/opd/data/
+!train/opd/data/*.py
+logs/
+temp/
+*.log
+*.lock
+!uv.lock
+*.safetensors
+*.pth
+*.pt
+*.bin
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Temporary validation tests (local only)
+/tests/
+/evaluation/tests/
+/inference/vllm/tests/
+/train/opd/tests/
+
+# Local test, tool, and demo caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+/demo/web_demo/runtime/
+
+!train/sft/data/
+!train/sft/data/*.py
+/demo/web_demo/tests/
+train/opd/envs/opd_vllm/.venv
+train/opd/envs/opd_vllm/.venv/

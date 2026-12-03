@@ -1,0 +1,248 @@
+{
+  "dataset_url": "https://huggingface.co/datasets/nvidia/describe-anything-dataset",
+  "license": "NVIDIA Noncommercial License; see dataset LICENSE",
+  "annotations": "intern_datasets/describe-anything-dataset/LVIS/annotations.json",
+  "box_method": "Axis-aligned bounds of the original DAM annotation mask; images retain source dimensions.",
+  "examples": [
+    {
+      "file": "dam_01.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000002585.jpg",
+      "image_id": "000000002585",
+      "regions": [
+        {
+          "box": [
+            365,
+            341,
+            523,
+            460
+          ],
+          "category": "bowl",
+          "annotation_id": 1187096
+        },
+        {
+          "box": [
+            462,
+            171,
+            640,
+            301
+          ],
+          "category": "stove",
+          "annotation_id": 1187101
+        }
+      ]
+    },
+    {
+      "file": "dam_02.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000053755.jpg",
+      "image_id": "000000053755",
+      "regions": [
+        {
+          "box": [
+            70,
+            6,
+            626,
+            466
+          ],
+          "category": "bird",
+          "annotation_id": 1140565
+        }
+      ]
+    },
+    {
+      "file": "dam_03.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000059106.jpg",
+      "image_id": "000000059106",
+      "regions": [
+        {
+          "box": [
+            225,
+            17,
+            297,
+            252
+          ],
+          "category": "traffic light",
+          "annotation_id": 371296
+        },
+        {
+          "box": [
+            161,
+            29,
+            222,
+            282
+          ],
+          "category": "traffic light",
+          "annotation_id": 371295
+        }
+      ]
+    },
+    {
+      "file": "dam_04.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000046014.jpg",
+      "image_id": "000000046014",
+      "regions": [
+        {
+          "box": [
+            1,
+            132,
+            562,
+            443
+          ],
+          "category": "bread",
+          "annotation_id": 571457
+        },
+        {
+          "box": [
+            144,
+            6,
+            322,
+            163
+          ],
+          "category": "cup",
+          "annotation_id": 571455
+        }
+      ]
+    },
+    {
+      "file": "dam_05.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000558927.jpg",
+      "image_id": "000000558927",
+      "regions": [
+        {
+          "box": [
+            205,
+            34,
+            487,
+            344
+          ],
+          "category": "giraffe",
+          "annotation_id": 540291
+        },
+        {
+          "box": [
+            218,
+            174,
+            329,
+            341
+          ],
+          "category": "giraffe",
+          "annotation_id": 540290
+        }
+      ]
+    },
+    {
+      "file": "dam_06.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000302383.jpg",
+      "image_id": "000000302383",
+      "regions": [
+        {
+          "box": [
+            24,
+            20,
+            582,
+            529
+          ],
+          "category": "bus (vehicle)",
+          "annotation_id": 1184808
+        }
+      ]
+    },
+    {
+      "file": "dam_07.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000513445.jpg",
+      "image_id": "000000513445",
+      "regions": [
+        {
+          "box": [
+            156,
+            240,
+            386,
+            420
+          ],
+          "category": "doughnut",
+          "annotation_id": 873391
+        },
+        {
+          "box": [
+            0,
+            64,
+            365,
+            374
+          ],
+          "category": "teapot",
+          "annotation_id": 873392
+        }
+      ]
+    },
+    {
+      "file": "dam_08.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000237186.jpg",
+      "image_id": "000000237186",
+      "regions": [
+        {
+          "box": [
+            0,
+            46,
+            480,
+            521
+          ],
+          "category": "fire engine",
+          "annotation_id": 548933
+        }
+      ]
+    },
+    {
+      "file": "dam_09.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000235788.jpg",
+      "image_id": "000000235788",
+      "regions": [
+        {
+          "box": [
+            51,
+            26,
+            503,
+            363
+          ],
+          "category": "car (automobile)",
+          "annotation_id": 61984
+        },
+        {
+          "box": [
+            493,
+            149,
+            640,
+            282
+          ],
+          "category": "car (automobile)",
+          "annotation_id": 61983
+        }
+      ]
+    },
+    {
+      "file": "dam_10.jpg",
+      "dataset": "NVIDIA Describe Anything Dataset / LVIS / train",
+      "image": "data/describe-anything-dataset/LVIS/images/000000292587.jpg",
+      "image_id": "000000292587",
+      "regions": [
+        {
+          "box": [
+            160,
+            78,
+            639,
+            425
+          ],
+          "category": "dog",
+          "annotation_id": 957676
+        }
+      ]
+    }
+  ]
+}
